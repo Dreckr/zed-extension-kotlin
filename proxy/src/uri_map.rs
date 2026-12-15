@@ -1,0 +1,374 @@
+//! Deterministic archive source cache and bidirectional URI mapping.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+const CACHE_DIR_NAME: &str = "kotlin-lsp-sources";
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+#[derive(Clone)]
+pub struct UriMap {
+    cache_dir: PathBuf,
+    marker: String,
+    reverse: Arc<Mutex<HashMap<PathBuf, String>>>,
+}
+
+impl UriMap {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        let canonical = canonicalize_best_effort(&cache_dir);
+        let marker = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(CACHE_DIR_NAME)
+            .to_string();
+        Self {
+            cache_dir: canonical,
+            marker,
+            reverse: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn default_temp() -> Self {
+        Self::new(env::temp_dir().join(CACHE_DIR_NAME))
+    }
+
+    pub fn cache_marker(&self) -> &str {
+        &self.marker
+    }
+
+    pub fn cache_path_for(&self, archive_path: &str, inner: &str) -> PathBuf {
+        let file_name = inner.rsplit('/').next().unwrap_or("Unknown");
+        let (stem, ext) = file_name.rsplit_once('.').unwrap_or((file_name, "txt"));
+        let hash = fnv1a_64(&[archive_path.as_bytes(), &[0u8], inner.as_bytes()]);
+        let dir = canonicalize_best_effort(&self.cache_dir);
+        dir.join(format!("{stem}-{hash:016x}.{ext}"))
+    }
+
+    pub fn extract_and_register(
+        &self,
+        original_uri: &str,
+        archive_path: &str,
+        inner: &str,
+    ) -> Option<String> {
+        fs::create_dir_all(&self.cache_dir).ok()?;
+        let out_path = self.cache_path_for(archive_path, inner);
+
+        if !out_path.exists() {
+            let content = read_zip_entry(archive_path, inner)?;
+            fs::write(&out_path, content).ok()?;
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(&out_path, perms);
+            }
+        }
+
+        let sidecar = sidecar_path(&out_path);
+        if !sidecar.exists() {
+            let _ = fs::write(&sidecar, original_uri.as_bytes());
+        }
+
+        let key = canonicalize_best_effort(&out_path);
+        self.reverse
+            .lock()
+            .unwrap()
+            .insert(key.clone(), original_uri.to_string());
+
+        Some(path_to_file_uri(&key))
+    }
+
+    pub fn lookup_original_uri(&self, file_uri: &str) -> Option<String> {
+        let path = file_uri_to_path(file_uri)?;
+        let canonical = canonicalize_best_effort(&path);
+        let cache_root = canonicalize_best_effort(&self.cache_dir);
+        if !canonical.starts_with(&cache_root) {
+            return None;
+        }
+
+        if let Some(uri) = self.reverse.lock().unwrap().get(&canonical).cloned() {
+            return Some(uri);
+        }
+
+        let sidecar = sidecar_path(&canonical);
+        let contents = fs::read_to_string(&sidecar).ok()?;
+        let uri = contents.trim().to_string();
+        if uri.is_empty() {
+            return None;
+        }
+
+        self.reverse.lock().unwrap().insert(canonical, uri.clone());
+        Some(uri)
+    }
+
+    pub fn is_cached_file_uri(&self, file_uri: &str) -> bool {
+        let Some(path) = file_uri_to_path(file_uri) else {
+            return false;
+        };
+        let canonical = canonicalize_best_effort(&path);
+        let cache_root = canonicalize_best_effort(&self.cache_dir);
+        canonical.starts_with(&cache_root)
+    }
+}
+
+fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for chunk in chunks {
+        for &b in *chunk {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    hash
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn sidecar_path(cached_path: &Path) -> PathBuf {
+    let mut os = cached_path.as_os_str().to_os_string();
+    os.push(".uri");
+    PathBuf::from(os)
+}
+
+fn read_zip_entry(archive: &str, inner: &str) -> Option<Vec<u8>> {
+    let file = fs::File::open(archive).ok()?;
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+    let mut entry = zip.by_name(inner).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(hi << 4 | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode_path(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let encoded = percent_encode_path(&normalized);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(rest);
+    #[cfg(windows)]
+    {
+        let trimmed = decoded
+            .strip_prefix('/')
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(&decoded);
+        Some(PathBuf::from(trimmed))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn make_test_zip(dir: &Path, name: &str, entry: &str, content: &str) -> PathBuf {
+        let zip_path = dir.join(name);
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file(entry, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+        writer.finish().unwrap();
+        zip_path
+    }
+
+    fn cleanup_dir(dir: &Path) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    cleanup_dir(&path);
+                } else if let Ok(meta) = fs::metadata(&path) {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&path, perms);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_path_is_deterministic_and_avoids_same_filename_collisions() {
+        let dir = env::temp_dir().join("kotlin-lsp-uri-map-test-det");
+        let map = UriMap::new(dir);
+        let a1 = map.cache_path_for("/a/lib-1-sources.jar", "kotlin/Strings.kt");
+        let a2 = map.cache_path_for("/a/lib-1-sources.jar", "kotlin/Strings.kt");
+        let b = map.cache_path_for("/b/lib-2-sources.jar", "kotlin/Strings.kt");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert!(a1
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("Strings-"));
+        assert!(a1.extension().unwrap() == "kt");
+    }
+
+    #[test]
+    fn extracts_marks_readonly_and_round_trips_memory_and_cold_sidecar() {
+        let root = env::temp_dir().join(format!("kotlin-lsp-test-{}", std::process::id()));
+        cleanup_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("kotlin-lsp-sources");
+        let zip_path = make_test_zip(
+            &root,
+            "my lib-sources.jar",
+            "pkg/My File.kt",
+            "class MyFile",
+        );
+        let orig_uri = format!(
+            "jar://{}!/pkg/My%20File.kt",
+            path_to_file_uri(&zip_path).trim_start_matches("file://")
+        );
+
+        let map1 = UriMap::new(cache.clone());
+        let file_uri = map1
+            .extract_and_register(&orig_uri, &zip_path.to_string_lossy(), "pkg/My File.kt")
+            .unwrap();
+        assert!(file_uri.starts_with("file://"));
+        assert!(file_uri.contains("My%20File-"));
+
+        let extracted = file_uri_to_path(&file_uri).unwrap();
+        assert_eq!(fs::read_to_string(&extracted).unwrap(), "class MyFile");
+        assert!(fs::metadata(&extracted).unwrap().permissions().readonly());
+        assert_eq!(
+            map1.lookup_original_uri(&file_uri).as_deref(),
+            Some(orig_uri.as_str())
+        );
+        assert!(map1.is_cached_file_uri(&file_uri));
+
+        // Fresh UriMap simulates LSP restart with tab still open: resolves via .uri sidecar
+        let map2 = UriMap::new(cache.clone());
+        assert_eq!(
+            map2.lookup_original_uri(&file_uri).as_deref(),
+            Some(orig_uri.as_str())
+        );
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn heals_missing_sidecar_for_existing_readonly_file_and_handles_missing_sidecar_lookup() {
+        let root = env::temp_dir().join(format!("kotlin-lsp-heal-{}", std::process::id()));
+        cleanup_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("kotlin-lsp-sources");
+        let zip_path = make_test_zip(
+            &root,
+            "stdlib-sources.jar",
+            "kotlin/Boolean.kt",
+            "class Boolean",
+        );
+        let orig_uri = "jar:///stdlib-sources.jar!/kotlin/Boolean.kt";
+
+        let map = UriMap::new(cache.clone());
+        let file_uri = map
+            .extract_and_register(orig_uri, &zip_path.to_string_lossy(), "kotlin/Boolean.kt")
+            .unwrap();
+        let extracted = file_uri_to_path(&file_uri).unwrap();
+        let sidecar = sidecar_path(&extracted);
+        fs::remove_file(&sidecar).unwrap();
+
+        // Lookup on fresh map without sidecar returns None cleanly (no panic)
+        let cold_map = UriMap::new(cache.clone());
+        assert_eq!(cold_map.lookup_original_uri(&file_uri), None);
+
+        // Re-registering heals missing sidecar even though extracted file is read-only
+        let healed_uri = cold_map
+            .extract_and_register(orig_uri, &zip_path.to_string_lossy(), "kotlin/Boolean.kt")
+            .unwrap();
+        assert_eq!(healed_uri, file_uri);
+        assert_eq!(
+            UriMap::new(cache).lookup_original_uri(&file_uri).as_deref(),
+            Some(orig_uri)
+        );
+
+        cleanup_dir(&root);
+    }
+}
