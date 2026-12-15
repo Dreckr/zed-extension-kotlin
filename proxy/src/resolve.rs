@@ -1,0 +1,449 @@
+//! Bidirectional LSP message URI rewriting and cached-document notification routing.
+
+#![allow(dead_code)]
+
+use serde_json::Value;
+
+use crate::uri_map::{percent_decode, UriMap};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseRewriteKind {
+    Locations,
+    WorkspaceSymbols,
+    HierarchyItems,
+    IncomingCalls,
+    OutgoingCalls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachedDocMode {
+    RewriteToArchive,
+    Suppress,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NotificationAction {
+    ForwardRaw,
+    ForwardRewritten(Value),
+    Drop,
+}
+
+pub fn response_rewrite_kind(method: &str) -> Option<ResponseRewriteKind> {
+    match method {
+        "textDocument/definition"
+        | "textDocument/typeDefinition"
+        | "textDocument/implementation"
+        | "textDocument/declaration"
+        | "textDocument/references" => Some(ResponseRewriteKind::Locations),
+        "workspace/symbol" => Some(ResponseRewriteKind::WorkspaceSymbols),
+        "textDocument/prepareCallHierarchy"
+        | "textDocument/prepareTypeHierarchy"
+        | "typeHierarchy/supertypes"
+        | "typeHierarchy/subtypes" => Some(ResponseRewriteKind::HierarchyItems),
+        "callHierarchy/incomingCalls" => Some(ResponseRewriteKind::IncomingCalls),
+        "callHierarchy/outgoingCalls" => Some(ResponseRewriteKind::OutgoingCalls),
+        _ => None,
+    }
+}
+
+pub fn rewrite_response(
+    msg: &mut Value,
+    kind: ResponseRewriteKind,
+    uri_map: &UriMap,
+) -> bool {
+    match kind {
+        ResponseRewriteKind::Locations => {
+            let results = match msg.get_mut("result") {
+                Some(Value::Array(arr)) => arr.iter_mut().collect::<Vec<_>>(),
+                Some(obj @ Value::Object(_)) => vec![obj],
+                _ => return false,
+            };
+            let mut rewritten = false;
+            for loc in results {
+                for key in ["uri", "targetUri"] {
+                    if rewrite_object_uri_field(loc, key, uri_map) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::WorkspaceSymbols => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for sym in arr {
+                if let Some(loc) = sym.get_mut("location") {
+                    if rewrite_object_uri_field(loc, "uri", uri_map) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::HierarchyItems => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for item in arr {
+                if rewrite_object_uri_field(item, "uri", uri_map) {
+                    rewritten = true;
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::IncomingCalls => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for call in arr {
+                if let Some(from) = call.get_mut("from") {
+                    if rewrite_object_uri_field(from, "uri", uri_map) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::OutgoingCalls => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for call in arr {
+                if let Some(to) = call.get_mut("to") {
+                    if rewrite_object_uri_field(to, "uri", uri_map) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+    }
+}
+
+fn rewrite_object_uri_field(obj: &mut Value, key: &str, uri_map: &UriMap) -> bool {
+    let Some(uri) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else {
+        return false;
+    };
+    let Some(new_uri) = resolve_archive_uri(&uri, uri_map) else {
+        return false;
+    };
+    if let Some(slot) = obj.get_mut(key) {
+        *slot = Value::String(new_uri);
+        return true;
+    }
+    false
+}
+
+fn resolve_archive_uri(uri: &str, uri_map: &UriMap) -> Option<String> {
+    let (archive_uri, inner_raw) = split_archive_uri(uri)?;
+    let archive_path = uri_to_path(archive_uri);
+    let inner = percent_decode(inner_raw.trim_start_matches('/'));
+
+    // Skip compiled JVM bytecode entries in Slice 1 (handled via `decompile` in Slice 2).
+    if inner.to_ascii_lowercase().ends_with(".class") {
+        lsp_warn!("skipping binary .class archive entry without sources: {uri}");
+        return None;
+    }
+
+    match uri_map.extract_and_register(uri, &archive_path, &inner) {
+        Some(file_uri) => Some(file_uri),
+        None => {
+            lsp_warn!("failed to extract archive entry {inner} from {archive_path}");
+            None
+        }
+    }
+}
+
+pub fn rewrite_request_uris(msg: &mut Value, uri_map: &UriMap) -> bool {
+    let mut rewritten = false;
+    for pointer in ["/params/textDocument/uri", "/params/item/uri"] {
+        let Some(current) = msg.pointer(pointer).and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if let Some(original_uri) = uri_map.lookup_original_uri(&current) {
+            if let Some(slot) = msg.pointer_mut(pointer) {
+                *slot = Value::String(original_uri);
+                rewritten = true;
+            }
+        }
+    }
+    rewritten
+}
+
+pub fn route_notification(
+    msg: &Value,
+    uri_map: &UriMap,
+    mode: CachedDocMode,
+) -> NotificationAction {
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return NotificationAction::ForwardRaw;
+    };
+    let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+        return NotificationAction::ForwardRaw;
+    };
+    if !uri_map.is_cached_file_uri(uri) {
+        return NotificationAction::ForwardRaw;
+    }
+
+    match method {
+        "textDocument/didChange" | "textDocument/didSave" => NotificationAction::Drop,
+        "textDocument/didOpen" | "textDocument/didClose" => match mode {
+            CachedDocMode::Suppress => NotificationAction::Drop,
+            CachedDocMode::RewriteToArchive => {
+                let Some(original_uri) = uri_map.lookup_original_uri(uri) else {
+                    return NotificationAction::Drop;
+                };
+                let mut cloned = msg.clone();
+                if let Some(slot) = cloned.pointer_mut("/params/textDocument/uri") {
+                    *slot = Value::String(original_uri);
+                    NotificationAction::ForwardRewritten(cloned)
+                } else {
+                    NotificationAction::Drop
+                }
+            }
+        },
+        _ => NotificationAction::ForwardRaw,
+    }
+}
+
+/// Split `…/foo.jar!/inner/File.kt` into (`…/foo.jar` with its scheme, `inner/File.kt`).
+/// Matches both `.jar!/` and `.zip!/` case-insensitively.
+pub fn split_archive_uri(uri: &str) -> Option<(&str, &str)> {
+    let lower = uri.to_ascii_lowercase();
+    let sep = [".jar!/", ".zip!/"]
+        .iter()
+        .filter_map(|marker| lower.find(marker).map(|i| i + 4))
+        .min()?;
+
+    let archive = &uri[..sep];
+    let inner = uri[sep..].strip_prefix("!/")?;
+    Some((archive, inner))
+}
+
+/// Turn an archive URI (`jar:///...`, `file:///...`) into a local filesystem path.
+pub fn uri_to_path(archive_uri: &str) -> String {
+    let stripped = archive_uri
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(archive_uri);
+    let decoded = percent_decode(stripped);
+
+    #[cfg(windows)]
+    {
+        return decoded
+            .strip_prefix('/')
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .map(str::to_owned)
+            .unwrap_or(decoded);
+    }
+    #[cfg(not(windows))]
+    {
+        decoded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use zip::write::SimpleFileOptions;
+
+    fn fixture_jar(dir: &Path) -> PathBuf {
+        let zip_path = dir.join("stdlib-sources.jar");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut w = zip::ZipWriter::new(file);
+        w.start_file("kotlin/Boolean.kt", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"public expect class Boolean").unwrap();
+        w.start_file("kotlin/Binary.class", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(&[0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+        w.finish().unwrap();
+        zip_path
+    }
+
+    fn cleanup_dir(dir: &Path) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    cleanup_dir(&path);
+                } else if let Ok(meta) = std::fs::metadata(&path) {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&path, perms);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn splits_jar_zip_and_ignores_plain_files() {
+        assert_eq!(
+            split_archive_uri("jar:///opt/jdk/lib/src.zip!/java.base/java/time/Instant.java"),
+            Some(("jar:///opt/jdk/lib/src.zip", "java.base/java/time/Instant.java"))
+        );
+        assert_eq!(
+            split_archive_uri("file:///Users/Jane%20Doe/lib-sources.jar!/pkg/My%20File.kt"),
+            Some(("file:///Users/Jane%20Doe/lib-sources.jar", "pkg/My%20File.kt"))
+        );
+        assert_eq!(split_archive_uri("file:///home/u/project/Main.kt"), None);
+        assert_eq!(
+            uri_to_path("jar:///Users/Jane%20Doe/lib-sources.jar"),
+            "/Users/Jane Doe/lib-sources.jar"
+        );
+    }
+
+    #[test]
+    fn classifies_all_supported_location_methods() {
+        assert_eq!(
+            response_rewrite_kind("textDocument/definition"),
+            Some(ResponseRewriteKind::Locations)
+        );
+        assert_eq!(
+            response_rewrite_kind("textDocument/references"),
+            Some(ResponseRewriteKind::Locations)
+        );
+        assert_eq!(
+            response_rewrite_kind("workspace/symbol"),
+            Some(ResponseRewriteKind::WorkspaceSymbols)
+        );
+        assert_eq!(
+            response_rewrite_kind("textDocument/prepareCallHierarchy"),
+            Some(ResponseRewriteKind::HierarchyItems)
+        );
+        assert_eq!(
+            response_rewrite_kind("callHierarchy/incomingCalls"),
+            Some(ResponseRewriteKind::IncomingCalls)
+        );
+        assert_eq!(
+            response_rewrite_kind("callHierarchy/outgoingCalls"),
+            Some(ResponseRewriteKind::OutgoingCalls)
+        );
+        assert_eq!(
+            response_rewrite_kind("typeHierarchy/supertypes"),
+            Some(ResponseRewriteKind::HierarchyItems)
+        );
+        assert_eq!(response_rewrite_kind("textDocument/hover"), None);
+    }
+
+    #[test]
+    fn rewrites_locations_location_links_workspace_symbols_and_hierarchy() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-resolve-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let jar_uri = format!("jar://{}!/kotlin/Boolean.kt", jar.to_string_lossy());
+
+        // LocationLink[]
+        let mut def = json!({"jsonrpc":"2.0","id":1,"result":[{"targetUri": jar_uri}]});
+        assert!(rewrite_response(&mut def, ResponseRewriteKind::Locations, &map));
+        let cached = def["result"][0]["targetUri"].as_str().unwrap().to_string();
+        assert!(cached.starts_with("file://"));
+
+        // workspace/symbol
+        let mut sym =
+            json!({"jsonrpc":"2.0","id":2,"result":[{"name":"Boolean","location":{"uri": jar_uri}}]});
+        assert!(rewrite_response(
+            &mut sym,
+            ResponseRewriteKind::WorkspaceSymbols,
+            &map
+        ));
+        assert_eq!(sym["result"][0]["location"]["uri"], cached);
+
+        // callHierarchy/incomingCalls + outgoingCalls
+        let mut inc = json!({"jsonrpc":"2.0","id":3,"result":[{"from":{"uri": jar_uri}}]});
+        assert!(rewrite_response(
+            &mut inc,
+            ResponseRewriteKind::IncomingCalls,
+            &map
+        ));
+        assert_eq!(inc["result"][0]["from"]["uri"], cached);
+
+        let mut out = json!({"jsonrpc":"2.0","id":4,"result":[{"to":{"uri": jar_uri}}]});
+        assert!(rewrite_response(
+            &mut out,
+            ResponseRewriteKind::OutgoingCalls,
+            &map
+        ));
+        assert_eq!(out["result"][0]["to"]["uri"], cached);
+
+        // Reverse rewrite: hover & callHierarchy/incomingCalls
+        let mut hover = json!({"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri": cached}}});
+        assert!(rewrite_request_uris(&mut hover, &map));
+        assert_eq!(hover["params"]["textDocument"]["uri"], jar_uri);
+
+        let mut call_req = json!({"jsonrpc":"2.0","id":6,"method":"callHierarchy/incomingCalls","params":{"item":{"uri": cached}}});
+        assert!(rewrite_request_uris(&mut call_req, &map));
+        assert_eq!(call_req["params"]["item"]["uri"], jar_uri);
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn skips_binary_class_entries_without_extracting() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-class-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let class_uri = format!("jar://{}!/kotlin/Binary.class", jar.to_string_lossy());
+        let mut resp = json!({"jsonrpc":"2.0","id":1,"result":{"uri": class_uri}});
+        assert!(!rewrite_response(&mut resp, ResponseRewriteKind::Locations, &map));
+        assert_eq!(resp["result"]["uri"], class_uri);
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn routes_cached_document_notifications_safely() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-notif-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let jar_uri = format!("jar://{}!/kotlin/Boolean.kt", jar.to_string_lossy());
+        let cached = map
+            .extract_and_register(&jar_uri, &jar.to_string_lossy(), "kotlin/Boolean.kt")
+            .unwrap();
+
+        let did_change = json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri": cached}}});
+        assert_eq!(
+            route_notification(&did_change, &map, CachedDocMode::RewriteToArchive),
+            NotificationAction::Drop
+        );
+        assert_eq!(
+            route_notification(&did_change, &map, CachedDocMode::Suppress),
+            NotificationAction::Drop
+        );
+
+        let did_open = json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri": cached,"text":"val x = \"\\\"id\\\": 1\""}}});
+        assert_eq!(
+            route_notification(&did_open, &map, CachedDocMode::Suppress),
+            NotificationAction::Drop
+        );
+        match route_notification(&did_open, &map, CachedDocMode::RewriteToArchive) {
+            NotificationAction::ForwardRewritten(v) => {
+                assert_eq!(v["params"]["textDocument"]["uri"], jar_uri)
+            }
+            other => panic!("expected ForwardRewritten, got {other:?}"),
+        }
+
+        let workspace_open = json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///project/Main.kt"}}});
+        assert_eq!(
+            route_notification(&workspace_open, &map, CachedDocMode::Suppress),
+            NotificationAction::ForwardRaw
+        );
+
+        cleanup_dir(&root);
+    }
+}
