@@ -103,13 +103,45 @@ impl zed::Extension for KotlinExtension {
     }
 }
 
+fn is_absolute_path_any_os(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with(r"\\") || path.starts_with("//") {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn sanitize_wasi_windows_dir(dir: &Path) -> String {
+    let s = dir.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        s[1..].to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
 fn resolve_lsp_binary_arg(binary_path: &str, current_dir: Option<&Path>) -> String {
-    let path = Path::new(binary_path);
-    if path.is_absolute() {
+    if is_absolute_path_any_os(binary_path) {
         return binary_path.to_string();
     }
     current_dir
-        .map(|dir| dir.join(path).to_string_lossy().into_owned())
+        .map(|dir| {
+            let base = sanitize_wasi_windows_dir(dir);
+            let sep = if base.ends_with('/') || base.ends_with('\\') {
+                ""
+            } else {
+                "/"
+            };
+            format!("{base}{sep}{binary_path}")
+        })
         .unwrap_or_else(|| binary_path.to_string())
 }
 
@@ -130,6 +162,24 @@ mod tests {
         assert_eq!(
             resolve_lsp_binary_arg("/usr/local/bin/kotlin-lsp", Some(dir)),
             "/usr/local/bin/kotlin-lsp"
+        );
+        // Windows absolute paths (drive and UNC) must stay intact even under wasm32-wasip2
+        assert_eq!(
+            resolve_lsp_binary_arg(r"C:\Users\dev\bin\kotlin-lsp.exe", Some(dir)),
+            r"C:\Users\dev\bin\kotlin-lsp.exe"
+        );
+        assert_eq!(
+            resolve_lsp_binary_arg(r"\\server\share\kotlin-lsp.exe", Some(dir)),
+            r"\\server\share\kotlin-lsp.exe"
+        );
+        // WASI Windows current_dir often has leading `/C:/...`; strip leading slash
+        let wasi_win_dir = Path::new("/C:/Users/dev/AppData/Local/Zed/extensions/work/kotlin");
+        assert_eq!(
+            resolve_lsp_binary_arg(
+                "kotlin-lsp-262/bin/intellij-server.exe",
+                Some(wasi_win_dir)
+            ),
+            "C:/Users/dev/AppData/Local/Zed/extensions/work/kotlin/kotlin-lsp-262/bin/intellij-server.exe"
         );
     }
 }

@@ -234,19 +234,33 @@ pub fn split_archive_uri(uri: &str) -> Option<(&str, &str)> {
     Some((archive, inner))
 }
 
-/// Turn an archive URI (`jar:///...`, `file:///...`) into a local filesystem path.
+/// Turn an archive URI (`jar:///...`, `file:///...`, `jar:file:/...`, `jar://file:///...`)
+/// into a local filesystem path.
 pub fn uri_to_path(archive_uri: &str) -> String {
-    let stripped = archive_uri
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(archive_uri);
-    let decoded = percent_decode(stripped);
+    let mut s = archive_uri;
+    // Strip optional outer archive scheme (`jar://`, `jar:`, `zip://`, `zip:`)
+    for prefix in ["jar://", "zip://", "jar:", "zip:"] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = &s[prefix.len()..];
+            break;
+        }
+    }
+    // Strip optional `file://`, `file:` (single-slash Java URL), or any generic `<scheme>://`
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+        s = &s[7..];
+    } else if s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
+        s = &s[5..];
+    } else if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+
+    let decoded = percent_decode(s);
 
     #[cfg(windows)]
     {
         return decoded
             .strip_prefix('/')
-            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .filter(|p| p.as_bytes().get(1) == Some(&b':'))
             .map(str::to_owned)
             .unwrap_or(decoded);
     }
@@ -311,6 +325,14 @@ mod tests {
         assert_eq!(split_archive_uri("file:///home/u/project/Main.kt"), None);
         assert_eq!(
             uri_to_path("jar:///Users/Jane%20Doe/lib-sources.jar"),
+            "/Users/Jane Doe/lib-sources.jar"
+        );
+        assert_eq!(
+            uri_to_path("jar:file:/Users/Jane%20Doe/lib-sources.jar"),
+            "/Users/Jane Doe/lib-sources.jar"
+        );
+        assert_eq!(
+            uri_to_path("jar://file:///Users/Jane%20Doe/lib-sources.jar"),
             "/Users/Jane Doe/lib-sources.jar"
         );
     }

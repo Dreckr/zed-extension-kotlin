@@ -133,25 +133,40 @@ fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
-            let mut result = canon_parent;
-            for part in tail.into_iter().rev() {
-                result.push(part);
+    let raw = if let Ok(canon) = fs::canonicalize(path) {
+        canon
+    } else {
+        let mut tail = Vec::new();
+        let mut cur = path;
+        let mut resolved = None;
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
             }
-            return result;
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                let mut result = canon_parent;
+                for part in tail.into_iter().rev() {
+                    result.push(part);
+                }
+                resolved = Some(result);
+                break;
+            }
+            cur = parent;
         }
-        cur = parent;
+        resolved.unwrap_or_else(|| path.to_path_buf())
+    };
+    strip_windows_verbatim(&raw)
+}
+
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
-    path.to_path_buf()
 }
 
 fn sidecar_path(cached_path: &Path) -> PathBuf {
@@ -214,9 +229,12 @@ fn percent_encode_path(s: &str) -> String {
 }
 
 pub fn path_to_file_uri(path: &Path) -> String {
-    let normalized = path.to_string_lossy().replace('\\', "/");
+    let clean = strip_windows_verbatim(path);
+    let normalized = clean.to_string_lossy().replace('\\', "/");
     let encoded = percent_encode_path(&normalized);
-    if encoded.starts_with('/') {
+    if let Some(unc) = encoded.strip_prefix("//") {
+        format!("file://{unc}")
+    } else if encoded.starts_with('/') {
         format!("file://{encoded}")
     } else {
         format!("file:///{encoded}")
@@ -373,5 +391,17 @@ mod tests {
         );
 
         cleanup_dir(&root);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix_when_building_file_uri() {
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\C:\Users\Jane Doe\Temp\kotlin-lsp-sources\Boolean-0123.kt")),
+            "file:///C:/Users/Jane%20Doe/Temp/kotlin-lsp-sources/Boolean-0123.kt"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\UNC\server\share\Boolean-0123.kt")),
+            "file://server/share/Boolean-0123.kt"
+        );
     }
 }

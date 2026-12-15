@@ -47,9 +47,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Test proxy binary
+        working-directory: proxy
+        run: cargo test --locked --target ${{ matrix.target }}
+        shell: bash
+
       - name: Build proxy binary
         working-directory: proxy
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
         shell: bash
 
       - name: Package binary (Unix)

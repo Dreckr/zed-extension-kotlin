@@ -31,7 +31,7 @@ impl Proxy {
     ) -> Result<String> {
         let home = worktree_home(worktree);
         if let Some(path) =
-            select_configured_or_cached(configuration, &mut self.cached_binary_path, home.as_deref())?
+            select_configured_or_cached(configuration, self.cached_binary_path.as_deref(), home.as_deref())?
         {
             return Ok(path);
         }
@@ -85,7 +85,7 @@ impl Proxy {
 
 fn select_configured_or_cached(
     configuration: &Option<Value>,
-    cached_binary_path: &mut Option<String>,
+    cached_binary_path: Option<&str>,
     home: Option<&str>,
 ) -> Result<Option<String>> {
     if let Some(raw_path) = configuration
@@ -94,12 +94,10 @@ fn select_configured_or_cached(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        let expanded = expand_leading_home(raw_path, home)?;
-        *cached_binary_path = Some(expanded.clone());
-        return Ok(Some(expanded));
+        return expand_leading_home(raw_path, home).map(Some);
     }
 
-    Ok(cached_binary_path.clone())
+    Ok(cached_binary_path.map(str::to_owned))
 }
 
 fn asset_for_platform(
@@ -221,18 +219,30 @@ mod tests {
     }
 
     #[test]
-    fn proxy_path_setting_overrides_previously_cached_path() {
+    fn proxy_path_setting_overrides_cached_and_clearing_reverts_to_downloaded_cache() {
         let cfg_v1 = Some(serde_json::json!({"proxy_path": "/first/proxy"}));
         let cfg_v2 = Some(serde_json::json!({"proxy_path": "/second/proxy"}));
-        let mut cached = Some("/first/proxy".to_string());
+        let cfg_none: Option<Value> = Some(serde_json::json!({}));
+        let cached = Some("/downloaded/proxy");
         assert_eq!(
-            select_configured_or_cached(&cfg_v2, &mut cached, None).unwrap(),
+            select_configured_or_cached(&cfg_v2, cached, None).unwrap(),
             Some("/second/proxy".to_string())
         );
-        assert_eq!(cached.as_deref(), Some("/second/proxy"));
         assert_eq!(
-            select_configured_or_cached(&cfg_v1, &mut cached, None).unwrap(),
+            select_configured_or_cached(&cfg_v1, cached, None).unwrap(),
             Some("/first/proxy".to_string())
+        );
+        assert_eq!(
+            select_configured_or_cached(&cfg_none, cached, None).unwrap(),
+            Some("/downloaded/proxy".to_string())
+        );
+        assert_eq!(
+            select_configured_or_cached(&cfg_v1, None, None).unwrap(),
+            Some("/first/proxy".to_string())
+        );
+        assert_eq!(
+            select_configured_or_cached(&cfg_none, None, None).unwrap(),
+            None
         );
     }
 }

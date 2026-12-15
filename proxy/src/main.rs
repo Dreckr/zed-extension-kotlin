@@ -106,6 +106,12 @@ fn handle_server_message(
         return ServerForward::Raw;
     };
 
+    // Server-to-client requests carry both `"id"` and `"method"` in an independent
+    // ID namespace; never evict a client request with the same ID.
+    if msg.get("method").is_some() {
+        return ServerForward::Raw;
+    }
+
     let kind = msg
         .get("id")
         .and_then(|id| tracked.lock().unwrap().remove(id));
@@ -165,7 +171,7 @@ fn main() {
 
     lsp_info!("kotlin-lsp process spawned (pid={})", child.id());
 
-    let child_stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let mut child_stdin = child.stdin.take().unwrap();
     let child_stdout = child.stdout.take().unwrap();
     let alive = Arc::new(AtomicBool::new(true));
     let tracked: Arc<Mutex<HashMap<Value, ResponseRewriteKind>>> =
@@ -174,7 +180,8 @@ fn main() {
     let mode = cached_doc_mode();
 
     // --- Thread 1: Zed stdin -> kotlin-lsp stdin ---
-    let stdin_writer = Arc::clone(&child_stdin);
+    // Move `child_stdin` directly into this thread so client EOF drops and closes
+    // the child's stdin pipe instead of holding it open across `child.wait()`.
     let alive_in = Arc::clone(&alive);
     let tracked_in = Arc::clone(&tracked);
     let uri_map_in = uri_map.clone();
@@ -185,12 +192,11 @@ fn main() {
             match reader.read_message() {
                 Ok(Some(raw)) => {
                     let forward = handle_client_message(&raw, &tracked_in, &uri_map_in, mode);
-                    let mut w = stdin_writer.lock().unwrap();
                     let write_res = match forward {
-                        ClientForward::Raw => write_raw(&mut *w, &raw),
+                        ClientForward::Raw => write_raw(&mut child_stdin, &raw),
                         ClientForward::Rewritten(msg) => {
                             let encoded = encode_lsp(&msg);
-                            write_raw(&mut *w, encoded.as_bytes())
+                            write_raw(&mut child_stdin, encoded.as_bytes())
                         }
                         ClientForward::Drop => Ok(()),
                     };
@@ -408,6 +414,56 @@ mod tests {
             tracked.lock().unwrap().get(&json!(12)),
             Some(&ResponseRewriteKind::Locations)
         );
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn server_request_with_colliding_id_does_not_evict_inflight_client_request() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-main-col-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let jar_uri = format!("jar://{}!/kotlin/Boolean.kt", jar.to_string_lossy());
+        let tracked = Mutex::new(HashMap::new());
+
+        // Client sends definition with id=1
+        let def_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "textDocument/definition",
+            "params": {"textDocument": {"uri": "file:///workspace/Main.kt"}, "position": {"line": 0, "character": 0}}
+        }));
+        assert_eq!(
+            handle_client_message(def_req.as_bytes(), &tracked, &map, CachedDocMode::RewriteToArchive),
+            ClientForward::Raw
+        );
+
+        // Server sends its OWN request with colliding id=1 before answering definition
+        let srv_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "window/workDoneProgress/create",
+            "params": {"token": "idx-1"}
+        }));
+        assert_eq!(
+            handle_server_message(srv_req.as_bytes(), &tracked, &map),
+            ServerForward::Raw
+        );
+
+        // Server now replies to client's id=1 definition -> must STILL be rewritten!
+        let def_resp = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": [{"uri": jar_uri}]
+        }));
+        match handle_server_message(def_resp.as_bytes(), &tracked, &map) {
+            ServerForward::Rewritten(msg) => {
+                assert!(msg["result"][0]["uri"].as_str().unwrap().starts_with("file://"));
+            }
+            other => panic!("expected Rewritten after colliding server request, got {other:?}"),
+        }
 
         cleanup_dir(&root);
     }
