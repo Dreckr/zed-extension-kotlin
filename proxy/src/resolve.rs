@@ -144,9 +144,10 @@ fn resolve_archive_uri(uri: &str, uri_map: &UriMap) -> Option<String> {
     let archive_path = uri_to_path(archive_uri);
     let inner = percent_decode(inner_raw.trim_start_matches('/'));
 
-    // Skip compiled JVM bytecode entries in Slice 1 (handled via `decompile` in Slice 2).
-    if inner.to_ascii_lowercase().ends_with(".class") {
-        lsp_warn!("skipping binary .class archive entry without sources: {uri}");
+    // Skip compiled bytecode and Kotlin binary metadata entries in Slice 1
+    // (handled via `decompile` in Slice 2).
+    if is_binary_archive_entry(&inner) {
+        lsp_warn!("skipping binary archive entry without sources: {uri}");
         return None;
     }
 
@@ -211,6 +212,14 @@ pub fn route_notification(
     }
 }
 
+fn is_binary_archive_entry(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    lower.ends_with(".class")
+        || lower.ends_with(".kotlin_builtins")
+        || lower.ends_with(".kotlin_metadata")
+        || lower.ends_with(".knm")
+}
+
 /// Split `…/foo.jar!/inner/File.kt` into (`…/foo.jar` with its scheme, `inner/File.kt`).
 /// Matches both `.jar!/` and `.zip!/` case-insensitively.
 pub fn split_archive_uri(uri: &str) -> Option<(&str, &str)> {
@@ -265,6 +274,9 @@ mod tests {
         w.start_file("kotlin/Binary.class", SimpleFileOptions::default())
             .unwrap();
         w.write_all(&[0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+        w.start_file("kotlin/kotlin.kotlin_builtins", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(&[0x08, 0x01, 0x12, 0xDD, 0xFF]).unwrap();
         w.finish().unwrap();
         zip_path
     }
@@ -391,16 +403,18 @@ mod tests {
     }
 
     #[test]
-    fn skips_binary_class_entries_without_extracting() {
+    fn skips_binary_class_and_kotlin_metadata_entries_without_extracting() {
         let root = std::env::temp_dir().join(format!("kotlin-lsp-class-{}", std::process::id()));
         cleanup_dir(&root);
         std::fs::create_dir_all(&root).unwrap();
         let jar = fixture_jar(&root);
         let map = UriMap::new(root.join("kotlin-lsp-sources"));
-        let class_uri = format!("jar://{}!/kotlin/Binary.class", jar.to_string_lossy());
-        let mut resp = json!({"jsonrpc":"2.0","id":1,"result":{"uri": class_uri}});
-        assert!(!rewrite_response(&mut resp, ResponseRewriteKind::Locations, &map));
-        assert_eq!(resp["result"]["uri"], class_uri);
+        for entry in ["kotlin/Binary.class", "kotlin/kotlin.kotlin_builtins"] {
+            let bin_uri = format!("jar://{}!/{entry}", jar.to_string_lossy());
+            let mut resp = json!({"jsonrpc":"2.0","id":1,"result":{"uri": bin_uri}});
+            assert!(!rewrite_response(&mut resp, ResponseRewriteKind::Locations, &map));
+            assert_eq!(resp["result"]["uri"], bin_uri);
+        }
         cleanup_dir(&root);
     }
 

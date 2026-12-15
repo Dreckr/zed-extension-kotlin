@@ -63,6 +63,9 @@ impl UriMap {
 
         if !out_path.exists() {
             let content = read_zip_entry(archive_path, inner)?;
+            if std::str::from_utf8(&content).is_err() {
+                return None;
+            }
             fs::write(&out_path, content).ok()?;
             if let Ok(meta) = fs::metadata(&out_path) {
                 let mut perms = meta.permissions();
