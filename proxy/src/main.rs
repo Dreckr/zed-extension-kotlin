@@ -13,6 +13,7 @@
 
 #[macro_use]
 mod log;
+mod commands;
 mod decompile;
 mod lsp;
 mod output;
