@@ -3,8 +3,9 @@ use zed_extension_api::serde_json::{self, Map, Value};
 
 use crate::language_servers::{KotlinLSP, KotlinLanguageServer};
 
-const EXTENSION_ONLY_KEYS: &[&str] = &["proxy_path", "jvm_args"];
+const EXTENSION_ONLY_KEYS: &[&str] = &["proxy_path", "jvm_args", "proxy_code_actions"];
 const IJ_JAVA_OPTIONS_ENV: &str = "IJ_JAVA_OPTIONS";
+const PROXY_CODE_ACTIONS_ENV: &str = "KOTLIN_LSP_PROXY_CODE_ACTIONS";
 const KOTLIN_LSP_SECTION: &str = "jetbrains.kotlin";
 
 fn default_kotlin_lsp_section() -> Value {
@@ -218,6 +219,17 @@ pub fn build_kotlin_lsp_env(
         env_map.insert(IJ_JAVA_OPTIONS_ENV.to_string(), merged);
     }
 
+    if settings
+        .and_then(|s| s.get("proxy_code_actions"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        && !env_map
+            .keys()
+            .any(|k| env_key_matches(k, PROXY_CODE_ACTIONS_ENV, case_insensitive))
+    {
+        env_map.insert(PROXY_CODE_ACTIONS_ENV.to_string(), "1".to_string());
+    }
+
     env_map.into_iter().collect()
 }
 
@@ -295,6 +307,7 @@ mod tests {
             Some(json!({
                 "proxy_path": "~/bin/kotlin-lsp-proxy",
                 "jvm_args": ["-Xmx4g"],
+                "proxy_code_actions": true,
                 "jetbrains.kotlin.hints.parameters": false,
                 "jetbrains.kotlin.hints.type.variable": false,
                 "jetbrains": {
@@ -312,6 +325,7 @@ mod tests {
 
         assert!(cfg.get("proxy_path").is_none());
         assert!(cfg.get("jvm_args").is_none());
+        assert!(cfg.get("proxy_code_actions").is_none());
         let expected_section = json!({
             "hints": {
                 "parameters": false,
@@ -513,5 +527,40 @@ mod tests {
         );
         assert_eq!(literal_section["jetbrains.kotlin"]["hints"]["parameters"], json!(false));
         assert_eq!(literal_section["jetbrains.kotlin"]["hints"]["type"]["variable"], json!(true));
+    }
+
+    #[test]
+    fn build_kotlin_lsp_env_maps_opt_in_proxy_code_actions_and_respects_binary_env() {
+        // Default / false / non-bool -> does not set KOTLIN_LSP_PROXY_CODE_ACTIONS
+        for s in [
+            None,
+            Some(json!({})),
+            Some(json!({ "proxy_code_actions": false })),
+            Some(json!({ "proxy_code_actions": "true" })),
+        ] {
+            assert_eq!(build_kotlin_lsp_env(None, s.as_ref(), None, false), vec![]);
+        }
+
+        // Explicit true -> sets KOTLIN_LSP_PROXY_CODE_ACTIONS=1
+        let enabled = json!({ "proxy_code_actions": true });
+        assert_eq!(
+            build_kotlin_lsp_env(None, Some(&enabled), None, false),
+            vec![("KOTLIN_LSP_PROXY_CODE_ACTIONS".to_string(), "1".to_string())]
+        );
+
+        // Explicit binary.env overrides settings.proxy_code_actions (including case-insensitive Windows)
+        let mut env_override = HashMap::new();
+        env_override.insert("KOTLIN_LSP_PROXY_CODE_ACTIONS".to_string(), "0".to_string());
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&env_override), Some(&enabled), None, false),
+            vec![("KOTLIN_LSP_PROXY_CODE_ACTIONS".to_string(), "0".to_string())]
+        );
+
+        let mut win_override = HashMap::new();
+        win_override.insert("kotlin_lsp_proxy_code_actions".to_string(), "0".to_string());
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&win_override), Some(&enabled), None, true),
+            vec![("kotlin_lsp_proxy_code_actions".to_string(), "0".to_string())]
+        );
     }
 }
