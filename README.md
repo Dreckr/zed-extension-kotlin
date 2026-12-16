@@ -166,11 +166,11 @@ To use a manually extracted release without putting `kotlin-lsp` on your `PATH`,
 
 Note that setting `lsp.kotlin-lsp.binary.path` causes Zed to launch `intellij-server` directly, bypassing `kotlin-lsp-proxy` and `settings.jvm_args` (so `--stdio` must be included in `binary.arguments` and JVM options in `binary.env.IJ_JAVA_OPTIONS`). To keep `kotlin-lsp-proxy` active with a local install, place `kotlin-lsp` on your `PATH` instead of setting `binary.path`.
 
-## Debugging (DAP)
+## Debugging (DAP) & Testing
 
 When `kotlin-lsp` is enabled and running through `kotlin-lsp-proxy`, the extension registers a **`Kotlin`** debug adapter powered by IntelliJ's built-in K2 Kotlin/JVM debugger (`start_debug_server`).
 
-Open any Kotlin file in your workspace so `kotlin-lsp` is active, then configure `.zed/debug.json` (or use the Debug panel / `run main` gutter button):
+Open any Kotlin file in your workspace so `kotlin-lsp` is active, then click a gutter Run / Debug button or configure `.zed/debug.json`:
 
 ```json
 [
@@ -191,5 +191,7 @@ Open any Kotlin file in your workspace so `kotlin-lsp` is active, then configure
 ]
 ```
 
-- **Launch:** Provide `file` (e.g. `$ZED_FILE`; top-level `mainClass` is derived automatically from `package` and `@file:JvmName`) and/or an explicit `mainClass` (for example `com.example.App` when using `companion object { @JvmStatic fun main }`).
-- **Attach (JUnit 5, Kotest, Gradle, Maven, remote JVMs):** Start any JVM or test run with JDWP enabled — for example `./gradlew test --debug-jvm --tests com.example.MySpec` or `./mvnw test -Dmaven.surefire.debug -Dtest=MySpec` — and attach on port `5005`. IntelliJ Kotlin LSP attaches to `127.0.0.1:<port>`, so for remote JVMs forward the JDWP port locally (e.g. `ssh -L 5005:127.0.0.1:5005 user@host`).
+- **Launch (`main`):** Provide `file` (e.g. `$ZED_FILE`) or click the gutter Run / Debug button on `fun main`. `mainClass` is derived automatically for top-level `fun main` (respecting `package` and `@file:JvmName`), `object App { @JvmStatic fun main }`, and `class App { companion object { @JvmStatic fun main } }`. Inside monorepos without a root build file, `cwd` defaults to the enclosing Gradle or Maven subproject.
+- **One-click Test & Kotest Run / Debug:** Click the gutter icon on JUnit (`@Test`, `@Nested`, test classes), Kotest spec classes (all 10 Kotest testing styles), or individual Kotest test blocks and groups (`describe`, `context`, `it`, `test`, `should`, `given`/`when`/`then`/`and`, `feature`/`scenario`, `expect`, StringSpec, FreeSpec, WordSpec) to run or debug directly. For test debugging, `kotlin-lsp-proxy` launches Gradle or Maven with an ephemeral JDWP debug port, streams build and test output to the Debug Console, attaches IntelliJ's debugger automatically, and cleans up the test process on disconnect. You can also run or debug the current test file via the `test current file` task.
+- **Step into Library & JDK Bytecode:** Stepping into dependencies or JDK frames automatically opens cached sources when available and decompiles source-less `.class` / `jrt://` bytecode on demand through `kotlin-lsp`.
+- **Attach (remote JVMs or custom runs):** Start any JVM with JDWP enabled (for example `-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:5005`) and attach on port `5005`. IntelliJ Kotlin LSP attaches to `127.0.0.1:<port>`, so for remote JVMs forward the JDWP port locally (e.g. `ssh -L 5005:127.0.0.1:5005 user@host`).
