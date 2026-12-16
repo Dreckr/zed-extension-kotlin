@@ -2,32 +2,109 @@
 
 #![allow(dead_code)]
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::{self, BufReader},
     net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 
 use crate::{
+    decompile::SharedStdin,
     lsp::{contains_subslice, encode_lsp, parse_lsp_content, write_raw, LspReader},
-    resolve::{resolve_uri_sync, SyncResolve},
+    monorepo::{find_enclosing_subproject, has_root_build_system, WorkspaceRoot},
+    pending::PendingResponses,
+    resolve::{parse_decompile_result, resolve_uri_sync, SyncResolve},
+    test_runner::{TestDebugProcess, TestLaunchSpec, DEFAULT_TEST_READY_TIMEOUT},
     uri_map::{file_uri_to_path, path_to_file_uri, UriMap},
 };
 
 pub const INTELLIJ_JVM_ADAPTER_ID: &str = "intellij_jvm";
 pub const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_DECOMPILE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_DAP_DECOMPILES_PER_STACK: usize = 8;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+pub struct DapDecompiler {
+    stdin: SharedStdin,
+    pending: Arc<PendingResponses>,
+    timeout: Duration,
+}
+
+impl DapDecompiler {
+    pub fn new(stdin: SharedStdin, pending: Arc<PendingResponses>) -> Self {
+        Self::with_timeout(stdin, pending, DEFAULT_DECOMPILE_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        stdin: SharedStdin,
+        pending: Arc<PendingResponses>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            stdin,
+            pending,
+            timeout,
+        }
+    }
+
+    pub fn decompile_to_local_path(&self, uri: &str, uri_map: &UriMap) -> Option<String> {
+        if let Some(cached_uri) = uri_map.lookup_cached_decompiled(uri) {
+            return file_uri_to_path(&cached_uri).map(|p| p.to_string_lossy().into_owned());
+        }
+
+        let (proxy_id, rx) = self.pending.register();
+        let req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": proxy_id,
+            "method": "workspace/executeCommand",
+            "params": {
+                "command": "decompile",
+                "arguments": [uri]
+            }
+        }));
+        if crate::write_shared_stdin(&self.stdin, req.as_bytes()).is_err() {
+            self.pending.remove(&proxy_id);
+            return None;
+        }
+
+        match rx.recv_timeout(self.timeout) {
+            Ok(resp) => {
+                let (code, language) = parse_decompile_result(&resp)?;
+                let file_uri =
+                    uri_map.register_decompiled(uri, &code, language.as_deref())?;
+                file_uri_to_path(&file_uri).map(|p| p.to_string_lossy().into_owned())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.pending.remove(&proxy_id);
+                let cancel = encode_lsp(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancelRequest",
+                    "params": {"id": proxy_id}
+                }));
+                let _ = crate::write_shared_stdin(&self.stdin, cancel.as_bytes());
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.pending.remove(&proxy_id);
+                None
+            }
+        }
+    }
+}
 
 pub fn spawn_one_shot_relay(
     target_port: u16,
     uri_map: UriMap,
+    decompiler: Option<DapDecompiler>,
     shutdown: Arc<AtomicBool>,
     accept_timeout: Duration,
 ) -> io::Result<u16> {
@@ -38,7 +115,14 @@ pub fn spawn_one_shot_relay(
     thread::Builder::new()
         .name("kotlin-lsp-dap-relay".to_string())
         .spawn(move || {
-            run_one_shot_relay(listener, target_port, uri_map, shutdown, accept_timeout);
+            run_one_shot_relay(
+                listener,
+                target_port,
+                uri_map,
+                decompiler,
+                shutdown,
+                accept_timeout,
+            );
         })?;
 
     Ok(relay_port)
@@ -48,6 +132,7 @@ fn run_one_shot_relay(
     listener: TcpListener,
     target_port: u16,
     uri_map: UriMap,
+    decompiler: Option<DapDecompiler>,
     shutdown: Arc<AtomicBool>,
     accept_timeout: Duration,
 ) {
@@ -80,9 +165,10 @@ fn run_one_shot_relay(
     let Ok(client_read) = client.try_clone() else {
         return;
     };
-    let Ok(mut client_write) = client.try_clone() else {
+    let Ok(client_write_raw) = client.try_clone() else {
         return;
     };
+    let client_write = Arc::new(Mutex::new(client_write_raw));
     let Ok(server_read) = server.try_clone() else {
         return;
     };
@@ -93,6 +179,14 @@ fn run_one_shot_relay(
     let uri_map_c2s = uri_map.clone();
     let client_for_s2c_shutdown = client.try_clone().ok();
     let server_for_c2s_shutdown = server.try_clone().ok();
+    let client_write_c2s = Arc::clone(&client_write);
+    let client_write_s2c = Arc::clone(&client_write);
+    let shutdown_c2s = Arc::clone(&shutdown);
+    let test_launch_seq = Arc::new(AtomicI64::new(-1));
+    let test_launch_seq_c2s = Arc::clone(&test_launch_seq);
+    let test_launch_seq_s2c = Arc::clone(&test_launch_seq);
+    let active_test_proc: Arc<Mutex<Option<TestDebugProcess>>> = Arc::new(Mutex::new(None));
+    let active_test_proc_c2s = Arc::clone(&active_test_proc);
 
     let c2s = thread::Builder::new()
         .name("kotlin-lsp-dap-c2s".to_string())
@@ -102,6 +196,33 @@ fn run_one_shot_relay(
             loop {
                 match reader.read_message() {
                     Ok(Some(raw)) => {
+                        if let Some(test_action) = maybe_handle_test_mode_launch(
+                            &raw,
+                            &client_write_c2s,
+                            &shutdown_c2s,
+                            &active_test_proc_c2s,
+                            &test_launch_seq_c2s,
+                        ) {
+                            let res = match test_action {
+                                TestLaunchAction::ForwardAttach(msg) => {
+                                    let encoded = encode_lsp(&msg);
+                                    write_raw(&mut server_write, encoded.as_bytes())
+                                }
+                                TestLaunchAction::ReplyError(err_resp) => {
+                                    let encoded = encode_lsp(&err_resp);
+                                    if let Ok(mut cw) = client_write_c2s.lock() {
+                                        write_raw(&mut *cw, encoded.as_bytes())
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            };
+                            if res.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+
                         let res = match rewrite_dap_client_message(&raw, &uri_map_c2s) {
                             Some(msg) => {
                                 let encoded = encode_lsp(&msg);
@@ -137,12 +258,27 @@ fn run_one_shot_relay(
         .spawn(move || {
             let mut reader = LspReader::new(BufReader::new(server_read));
             while let Ok(Some(raw)) = reader.read_message() {
-                let res = match rewrite_dap_server_message(&raw, &uri_map) {
-                    Some(msg) => {
-                        let encoded = encode_lsp(&msg);
-                        write_raw(&mut client_write, encoded.as_bytes())
+                let pending_test_seq = test_launch_seq_s2c.load(Ordering::Acquire);
+                let maybe_seq = (pending_test_seq >= 0).then_some(pending_test_seq);
+                let (rewritten, matched_test_seq) = rewrite_dap_server_message_full(
+                    &raw,
+                    &uri_map,
+                    decompiler.as_ref(),
+                    maybe_seq,
+                );
+                if matched_test_seq {
+                    test_launch_seq_s2c.store(-1, Ordering::Release);
+                }
+                let res = if let Ok(mut cw) = client_write_s2c.lock() {
+                    match rewritten {
+                        Some(msg) => {
+                            let encoded = encode_lsp(&msg);
+                            write_raw(&mut *cw, encoded.as_bytes())
+                        }
+                        None => write_raw(&mut *cw, &raw),
                     }
-                    None => write_raw(&mut client_write, &raw),
+                } else {
+                    break;
                 };
                 if res.is_err() {
                     break;
@@ -160,6 +296,90 @@ fn run_one_shot_relay(
     if let Ok(h) = s2c {
         let _ = h.join();
     }
+    // Guarantee child Gradle/Maven test process and temp init script are cleaned up on session exit.
+    drop(
+        active_test_proc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
+}
+
+enum TestLaunchAction {
+    ForwardAttach(Value),
+    ReplyError(Value),
+}
+
+fn maybe_handle_test_mode_launch(
+    raw: &[u8],
+    client_write: &Arc<Mutex<TcpStream>>,
+    shutdown: &Arc<AtomicBool>,
+    active_test_proc: &Arc<Mutex<Option<TestDebugProcess>>>,
+    test_launch_seq: &Arc<AtomicI64>,
+) -> Option<TestLaunchAction> {
+    if !contains_subslice(raw, b"\"launch\"") || !contains_subslice(raw, b"\"testMode\"") {
+        return None;
+    }
+    let msg = parse_lsp_content(raw)?;
+    if msg.get("type").and_then(Value::as_str) != Some("request")
+        || msg.get("command").and_then(Value::as_str) != Some("launch")
+    {
+        return None;
+    }
+    let args = msg.get("arguments").and_then(Value::as_object)?;
+    if args.get("testMode").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let seq = msg.get("seq").and_then(Value::as_i64).unwrap_or(0);
+
+    let spec = match TestLaunchSpec::from_dap_arguments(args) {
+        Ok(s) => s,
+        Err(err) => return Some(TestLaunchAction::ReplyError(dap_launch_error(seq, &err))),
+    };
+
+    // Drop any previous test process before starting a new one.
+    drop(
+        active_test_proc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
+
+    match TestDebugProcess::start(
+        &spec,
+        Arc::clone(client_write),
+        Arc::clone(shutdown),
+        DEFAULT_TEST_READY_TIMEOUT,
+    ) {
+        Ok(proc) => {
+            let port = proc.port();
+            *active_test_proc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(proc);
+            test_launch_seq.store(seq, Ordering::Release);
+            Some(TestLaunchAction::ForwardAttach(json!({
+                "seq": seq,
+                "type": "request",
+                "command": "attach",
+                "arguments": {
+                    "port": port,
+                    "hostName": "127.0.0.1"
+                }
+            })))
+        }
+        Err(err) => Some(TestLaunchAction::ReplyError(dap_launch_error(seq, &err))),
+    }
+}
+
+fn dap_launch_error(request_seq: i64, message: &str) -> Value {
+    json!({
+        "seq": 0,
+        "type": "response",
+        "request_seq": request_seq,
+        "success": false,
+        "command": "launch",
+        "message": message
+    })
 }
 
 pub fn rewrite_dap_client_message(raw: &[u8], uri_map: &UriMap) -> Option<Value> {
@@ -189,35 +409,75 @@ pub fn rewrite_dap_client_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
         }
         Some("launch") => {
             let args = msg.get_mut("arguments").and_then(Value::as_object_mut)?;
+            if args.get("testMode").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let mut modified = false;
+
+            let file_opt = args
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('$'))
+                .map(str::to_owned);
+
+            let disk_path = file_opt.as_ref().map(|file| {
+                if Path::new(file).is_absolute() {
+                    PathBuf::from(file)
+                } else if let Some(cwd) = args
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Path::new(cwd).join(file)
+                } else {
+                    PathBuf::from(file)
+                }
+            });
+
             let has_main_class = args
                 .get("mainClass")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
-            if has_main_class {
-                return None;
+            if !has_main_class {
+                if let (Some(file), Some(dp)) = (&file_opt, &disk_path) {
+                    if let Ok(source) = std::fs::read_to_string(dp) {
+                        if let Some(main_class) = derive_kotlin_main_class(file, &source) {
+                            args.insert("mainClass".to_string(), Value::String(main_class));
+                            modified = true;
+                        }
+                    }
+                }
             }
-            let file = args
-                .get("file")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('$'))?
-                .to_string();
-            let disk_path = if Path::new(&file).is_absolute() {
-                PathBuf::from(&file)
-            } else if let Some(cwd) = args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Path::new(cwd).join(&file)
-            } else {
-                PathBuf::from(&file)
-            };
-            let source = std::fs::read_to_string(&disk_path).ok()?;
-            let main_class = derive_kotlin_main_class(&file, &source)?;
-            args.insert("mainClass".to_string(), Value::String(main_class));
-            Some(msg)
+
+            // In monorepos where `cwd` is the monorepo root (no root build system), default `cwd`
+            // to the enclosing Gradle/Maven subproject root for `file`.
+            if let Some(dp) = &disk_path {
+                let current_cwd = args
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let subproject_root = match &current_cwd {
+                    Some(cwd_path) if !has_root_build_system(cwd_path) => {
+                        let ws = WorkspaceRoot::from_path(cwd_path.clone());
+                        find_enclosing_subproject(dp, &[ws]).map(|p| p.root)
+                    }
+                    None => crate::test_runner::resolve_test_project(dp).map(|p| p.root),
+                    _ => None,
+                };
+                if let Some(sub_root) = subproject_root {
+                    args.insert(
+                        "cwd".to_string(),
+                        Value::String(sub_root.to_string_lossy().into_owned()),
+                    );
+                    modified = true;
+                }
+            }
+
+            modified.then_some(msg)
         }
         Some("setBreakpoints") => {
             let source = msg
@@ -241,30 +501,68 @@ pub fn rewrite_dap_client_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
 }
 
 pub fn rewrite_dap_server_message(raw: &[u8], uri_map: &UriMap) -> Option<Value> {
+    rewrite_dap_server_message_full(raw, uri_map, None, None).0
+}
+
+pub fn rewrite_dap_server_message_full(
+    raw: &[u8],
+    uri_map: &UriMap,
+    decompiler: Option<&DapDecompiler>,
+    test_launch_seq: Option<i64>,
+) -> (Option<Value>, bool) {
+    let maybe_test_attach =
+        test_launch_seq.is_some() && contains_subslice(raw, b"\"attach\"");
     let maybe_uri = contains_subslice_ignore_ascii_case(raw, b"file://")
         || contains_subslice_ignore_ascii_case(raw, b"jar:")
         || contains_subslice_ignore_ascii_case(raw, b"jrt:")
         || contains_subslice_ignore_ascii_case(raw, b".jar!/")
         || contains_subslice_ignore_ascii_case(raw, b".zip!/");
-    if !maybe_uri {
-        return None;
+    if !maybe_uri && !maybe_test_attach {
+        return (None, false);
     }
 
-    let mut msg = parse_lsp_content(raw)?;
-    let msg_type = msg.get("type").and_then(Value::as_str)?;
+    let Some(mut msg) = parse_lsp_content(raw) else {
+        return (None, false);
+    };
+    let Some(msg_type) = msg.get("type").and_then(Value::as_str).map(str::to_owned) else {
+        return (None, false);
+    };
     let mut rewritten = false;
+    let mut matched_test_seq = false;
 
-    match msg_type {
+    if msg_type == "response" {
+        if let Some(expected_seq) = test_launch_seq {
+            if msg.get("request_seq").and_then(Value::as_i64) == Some(expected_seq)
+                && msg.get("command").and_then(Value::as_str) == Some("attach")
+            {
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert("command".to_string(), Value::String("launch".to_string()));
+                    rewritten = true;
+                    matched_test_seq = true;
+                }
+            }
+        }
+    }
+
+    match msg_type.as_str() {
         "response" => match msg.get("command").and_then(Value::as_str) {
             Some("stackTrace") => {
                 if let Some(frames) = msg
                     .pointer_mut("/body/stackFrames")
                     .and_then(Value::as_array_mut)
                 {
+                    let mut decompile_budget = MAX_DAP_DECOMPILES_PER_STACK;
+                    let mut attempted: HashMap<String, Option<String>> = HashMap::new();
                     for frame in frames {
                         if let Some(source) = frame.get_mut("source").and_then(Value::as_object_mut)
                         {
-                            rewritten |= rewrite_dap_source_object(source, uri_map);
+                            rewritten |= rewrite_dap_source_object_with_decompiler(
+                                source,
+                                uri_map,
+                                decompiler,
+                                &mut decompile_budget,
+                                &mut attempted,
+                            );
                         }
                     }
                 }
@@ -332,31 +630,28 @@ pub fn rewrite_dap_server_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
         _ => {}
     }
 
-    rewritten.then_some(msg)
+    (rewritten.then_some(msg), matched_test_seq)
 }
 
 fn file_uri_to_local_path(raw: &str) -> Option<String> {
-    let rest = raw
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
-        .map(|_| &raw[7..])?;
-    let normalized = if let Some(after_host) = rest
-        .get(..9)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("localhost"))
-        .map(|_| &rest[9..])
-        .filter(|tail| tail.starts_with('/'))
-    {
-        format!("file://{after_host}")
-    } else {
-        format!("file://{rest}")
-    };
-    let path = file_uri_to_path(&normalized)?;
-    Some(path.to_string_lossy().into_owned())
+    file_uri_to_path(raw).map(|p| p.to_string_lossy().into_owned())
 }
 
 fn rewrite_dap_source_object(
     source: &mut serde_json::Map<String, Value>,
     uri_map: &UriMap,
+) -> bool {
+    let mut budget = 0;
+    let mut attempted = HashMap::new();
+    rewrite_dap_source_object_with_decompiler(source, uri_map, None, &mut budget, &mut attempted)
+}
+
+fn rewrite_dap_source_object_with_decompiler(
+    source: &mut serde_json::Map<String, Value>,
+    uri_map: &UriMap,
+    decompiler: Option<&DapDecompiler>,
+    decompile_budget: &mut usize,
+    attempted: &mut HashMap<String, Option<String>>,
 ) -> bool {
     let Some(path) = source.get("path").and_then(Value::as_str).map(str::to_owned) else {
         return false;
@@ -365,15 +660,43 @@ fn rewrite_dap_source_object(
         source.insert("path".to_string(), Value::String(local_path));
         return true;
     }
-    if let SyncResolve::Resolved(file_uri) = resolve_uri_sync(&path, uri_map) {
-        if let Some(local_path) = file_uri_to_path(&file_uri) {
-            source.insert(
-                "path".to_string(),
-                Value::String(local_path.to_string_lossy().into_owned()),
-            );
-            source.remove("sourceReference");
-            return true;
+    match resolve_uri_sync(&path, uri_map) {
+        SyncResolve::Resolved(file_uri) => {
+            if let Some(local_path) = file_uri_to_path(&file_uri) {
+                source.insert(
+                    "path".to_string(),
+                    Value::String(local_path.to_string_lossy().into_owned()),
+                );
+                source.remove("sourceReference");
+                return true;
+            }
         }
+        SyncResolve::NeedsDecompile => {
+            let local_opt = if let Some(prev) = attempted.get(&path) {
+                prev.clone()
+            } else if let Some(cached_uri) = uri_map.lookup_cached_decompiled(&path) {
+                let p = file_uri_to_path(&cached_uri).map(|pb| pb.to_string_lossy().into_owned());
+                attempted.insert(path.clone(), p.clone());
+                p
+            } else if let Some(dec) = decompiler {
+                if *decompile_budget > 0 {
+                    *decompile_budget -= 1;
+                    let res = dec.decompile_to_local_path(&path, uri_map);
+                    attempted.insert(path.clone(), res.clone());
+                    res
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(local_path) = local_opt {
+                source.insert("path".to_string(), Value::String(local_path));
+                source.remove("sourceReference");
+                return true;
+            }
+        }
+        SyncResolve::Unchanged => {}
     }
     false
 }
@@ -787,11 +1110,282 @@ fn kotlin_file_facade_name(file_path: &str) -> Option<String> {
     Some(sanitized)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum KotlinToken {
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    At,
+    Dot,
+    Ident(String),
+    Other,
+}
+
+fn tokenize_kotlin_code(clean_source: &str) -> Vec<KotlinToken> {
+    let bytes = clean_source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            i += 3;
+            while i < bytes.len() {
+                if i + 2 < bytes.len()
+                    && bytes[i] == b'"'
+                    && bytes[i + 1] == b'"'
+                    && bytes[i + 2] == b'"'
+                {
+                    if i + 3 < bytes.len() && bytes[i + 3] == b'"' {
+                        i += 1;
+                    } else {
+                        i += 3;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(KotlinToken::Other);
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(KotlinToken::Other);
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(KotlinToken::Other);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            let ident = clean_source[start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            tokens.push(KotlinToken::Ident(ident));
+            continue;
+        }
+
+        let ch = clean_source[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '{' => {
+                tokens.push(KotlinToken::LBrace);
+                i += 1;
+            }
+            '}' => {
+                tokens.push(KotlinToken::RBrace);
+                i += 1;
+            }
+            '(' => {
+                tokens.push(KotlinToken::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(KotlinToken::RParen);
+                i += 1;
+            }
+            '@' => {
+                tokens.push(KotlinToken::At);
+                i += 1;
+            }
+            '.' => {
+                tokens.push(KotlinToken::Dot);
+                i += 1;
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                i += c.len_utf8();
+                while i < bytes.len() {
+                    let next = clean_source[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(KotlinToken::Ident(clean_source[start..i].to_string()));
+            }
+            _ => {
+                tokens.push(KotlinToken::Other);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    tokens
+}
+
+fn detect_jvm_static_main_owner(clean_source: &str) -> Option<String> {
+    let tokens = tokenize_kotlin_code(clean_source);
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut pending_top: Option<(String, bool)> = None;
+    let mut current_top: Option<(String, bool)> = None;
+    let mut pending_companion = false;
+    let mut in_companion = false;
+    let mut saw_jvm_static = false;
+    let mut jvm_static_owner: Option<String> = None;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            KotlinToken::LParen => {
+                paren_depth += 1;
+                i += 1;
+            }
+            KotlinToken::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            KotlinToken::LBrace => {
+                if brace_depth == 0 {
+                    current_top = pending_top.take();
+                } else if brace_depth == 1 && pending_companion {
+                    in_companion = true;
+                    pending_companion = false;
+                }
+                brace_depth += 1;
+                saw_jvm_static = false;
+                i += 1;
+            }
+            KotlinToken::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth < 2 {
+                    in_companion = false;
+                    pending_companion = false;
+                }
+                if brace_depth == 0 {
+                    current_top = None;
+                    pending_top = None;
+                }
+                saw_jvm_static = false;
+                i += 1;
+            }
+            KotlinToken::At if paren_depth == 0 => {
+                let is_simple = matches!(
+                    tokens.get(i + 1),
+                    Some(KotlinToken::Ident(name)) if name == "JvmStatic"
+                );
+                let is_fqn = matches!(
+                    (
+                        tokens.get(i + 1),
+                        tokens.get(i + 2),
+                        tokens.get(i + 3),
+                        tokens.get(i + 4),
+                        tokens.get(i + 5)
+                    ),
+                    (
+                        Some(KotlinToken::Ident(a)),
+                        Some(KotlinToken::Dot),
+                        Some(KotlinToken::Ident(b)),
+                        Some(KotlinToken::Dot),
+                        Some(KotlinToken::Ident(c)),
+                    ) if a == "kotlin" && b == "jvm" && c == "JvmStatic"
+                );
+                if is_simple {
+                    saw_jvm_static = true;
+                    i += 2;
+                } else if is_fqn {
+                    saw_jvm_static = true;
+                    i += 6;
+                } else {
+                    i += 1;
+                }
+            }
+            KotlinToken::Ident(word) if paren_depth == 0 => {
+                if brace_depth == 0 && (word == "class" || word == "object") {
+                    if let Some(KotlinToken::Ident(name)) = tokens.get(i + 1) {
+                        pending_top = Some((name.clone(), word == "object"));
+                        i += 2;
+                        continue;
+                    }
+                } else if brace_depth == 1
+                    && word == "companion"
+                    && matches!(tokens.get(i + 1), Some(KotlinToken::Ident(n)) if n == "object")
+                {
+                    if matches!(current_top, Some((_, false))) {
+                        pending_companion = true;
+                    }
+                    i += 2;
+                    continue;
+                } else if word == "fun"
+                    && matches!(tokens.get(i + 1), Some(KotlinToken::Ident(n)) if n == "main")
+                    && matches!(tokens.get(i + 2), Some(KotlinToken::LParen))
+                {
+                    if brace_depth == 0 {
+                        return None;
+                    }
+                    if saw_jvm_static && jvm_static_owner.is_none() {
+                        match (&current_top, brace_depth, in_companion) {
+                            (Some((name, true)), 1, _) => {
+                                jvm_static_owner = Some(name.clone());
+                            }
+                            (Some((name, false)), 2, true) => {
+                                jvm_static_owner = Some(name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    saw_jvm_static = false;
+                    i += 3;
+                    continue;
+                } else if matches!(
+                    word.as_str(),
+                    "val" | "var" | "class" | "interface" | "object" | "typealias" | "fun"
+                ) {
+                    saw_jvm_static = false;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    jvm_static_owner
+}
+
 pub fn derive_kotlin_main_class(file_path: &str, source: &str) -> Option<String> {
     let clean = strip_kotlin_comments(source);
     let pkg = extract_package_name(&clean);
-    let class_name =
-        extract_file_jvm_name(&clean).or_else(|| kotlin_file_facade_name(file_path))?;
+    let class_name = detect_jvm_static_main_owner(&clean)
+        .or_else(|| extract_file_jvm_name(&clean))
+        .or_else(|| kotlin_file_facade_name(file_path))?;
     Some(match pkg {
         Some(p) => format!("{p}.{class_name}"),
         None => class_name,
@@ -990,6 +1584,7 @@ mod tests {
         let relay_port = spawn_one_shot_relay(
             server_port,
             map.clone(),
+            None,
             Arc::clone(&shutdown),
             Duration::from_secs(5),
         )
@@ -1022,9 +1617,14 @@ mod tests {
 
         // Already-shutdown relay exits promptly and closes its listener
         shutdown.store(true, Ordering::Release);
-        let dead_port =
-            spawn_one_shot_relay(server_port, map.clone(), shutdown, Duration::from_secs(5))
-                .unwrap();
+        let dead_port = spawn_one_shot_relay(
+            server_port,
+            map.clone(),
+            None,
+            shutdown,
+            Duration::from_secs(5),
+        )
+        .unwrap();
         thread::sleep(Duration::from_millis(120));
         assert!(TcpStream::connect(("127.0.0.1", dead_port)).is_err());
 
@@ -1033,6 +1633,7 @@ mod tests {
         let timed_out_port = spawn_one_shot_relay(
             server_port,
             map,
+            None,
             timeout_shutdown,
             Duration::from_millis(60),
         )
@@ -1200,7 +1801,7 @@ mod tests {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let relay_port =
-            spawn_one_shot_relay(server_port, map, shutdown, Duration::from_secs(5)).unwrap();
+            spawn_one_shot_relay(server_port, map, None, shutdown, Duration::from_secs(5)).unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1313,6 +1914,363 @@ mod tests {
         }));
         assert!(rewrite_dap_server_message(vars_raw.as_bytes(), &map).is_none());
 
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn stack_trace_decompiles_uncached_bytecode_with_dedup_budget_and_timeout_cancel() {
+        let root = std::env::temp_dir().join(format!("kotlin-dap-decompile-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        // Wire a pipe-backed SharedStdin so a responder thread can read LSP decompile requests
+        // and fulfill them via PendingResponses.
+        let (stdin_read, stdin_write) = std::io::pipe().unwrap();
+        let shared_stdin: SharedStdin = Arc::new(Mutex::new(Some(Box::new(stdin_write))));
+        let pending = Arc::new(PendingResponses::new());
+        let pending_bg = Arc::clone(&pending);
+        let decompile_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decompile_calls_bg = Arc::clone(&decompile_calls);
+
+        let responder = thread::spawn(move || {
+            let mut reader = LspReader::new(BufReader::new(stdin_read));
+            let mut cancelled_ids = Vec::new();
+            while let Ok(Some(raw)) = reader.read_message() {
+                let msg = parse_lsp_content(&raw).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("$/cancelRequest") {
+                    if let Some(id) = msg["params"]["id"].as_str() {
+                        cancelled_ids.push(id.to_string());
+                    }
+                    continue;
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("workspace/executeCommand") {
+                    decompile_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    let id = msg["id"].as_str().unwrap().to_string();
+                    let uri = msg["params"]["arguments"][0].as_str().unwrap().to_string();
+                    if uri.contains("Slow.class") {
+                        // Do not reply so timeout + $/cancelRequest path runs
+                        continue;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "code": format!("// decompiled {}\nclass Stub {{}}", uri),
+                            "language": "kotlin"
+                        }
+                    });
+                    pending_bg.complete(&id, resp);
+                }
+            }
+            cancelled_ids
+        });
+
+        let decompiler = DapDecompiler::with_timeout(
+            Arc::clone(&shared_stdin),
+            Arc::clone(&pending),
+            Duration::from_millis(120),
+        );
+
+        // 10 unique frames + 1 duplicate of frame 0:
+        // Only MAX_DAP_DECOMPILES_PER_STACK (8) unique URIs should be decompiled; duplicate reuses cache.
+        let mut frames = Vec::new();
+        for i in 0..10 {
+            let uri = if i == 0 {
+                "jrt:///Library/Java/Home!/java.base/java/lang/Foo0.class".to_string()
+            } else {
+                format!("jar:///lib/dep.jar!/com/example/Class{}.class", i)
+            };
+            frames.push(json!({
+                "id": i + 1,
+                "name": format!("f{}", i),
+                "source": {"name": format!("Class{}.class", i), "path": uri, "sourceReference": 99}
+            }));
+        }
+        // Duplicate of frame 0 at the end should resolve from cache without consuming budget
+        frames.push(json!({
+            "id": 99,
+            "name": "f0_dup",
+            "source": {
+                "name": "Foo0.class",
+                "path": "jrt:///Library/Java/Home!/java.base/java/lang/Foo0.class",
+                "sourceReference": 99
+            }
+        }));
+
+        let st_raw = encode_lsp(&json!({
+            "seq": 20,
+            "request_seq": 5,
+            "type": "response",
+            "success": true,
+            "command": "stackTrace",
+            "body": {"stackFrames": frames}
+        }));
+        let (rewritten_opt, _) =
+            rewrite_dap_server_message_full(st_raw.as_bytes(), &map, Some(&decompiler), None);
+        let rewritten = rewritten_opt.unwrap();
+        let out_frames = rewritten["body"]["stackFrames"].as_array().unwrap();
+
+        assert_eq!(decompile_calls.load(Ordering::SeqCst), MAX_DAP_DECOMPILES_PER_STACK);
+        for i in 0..MAX_DAP_DECOMPILES_PER_STACK {
+            let src = &out_frames[i]["source"];
+            let p = src["path"].as_str().unwrap();
+            assert!(Path::new(p).is_file(), "frame {} should be decompiled", i);
+            assert!(src.get("sourceReference").is_none());
+        }
+        // Frames 8 and 9 exceeded the per-stack budget and remain untouched
+        for i in MAX_DAP_DECOMPILES_PER_STACK..10 {
+            let src = &out_frames[i]["source"];
+            assert!(src["path"].as_str().unwrap().starts_with("jar://"));
+            assert_eq!(src["sourceReference"], 99);
+        }
+        // Duplicate frame 10 resolved from cache with no extra decompile call
+        assert_eq!(
+            out_frames[10]["source"]["path"],
+            out_frames[0]["source"]["path"]
+        );
+        assert!(out_frames[10]["source"].get("sourceReference").is_none());
+
+        // Timeout test: Slow.class times out, leaves frame untouched, and emits $/cancelRequest
+        let slow_uri = "jar:///lib/dep.jar!/com/example/Slow.class";
+        let slow_raw = encode_lsp(&json!({
+            "seq": 21,
+            "request_seq": 6,
+            "type": "response",
+            "success": true,
+            "command": "stackTrace",
+            "body": {
+                "stackFrames": [{
+                    "id": 1,
+                    "name": "slow",
+                    "source": {"name": "Slow.class", "path": slow_uri, "sourceReference": 7}
+                }]
+            }
+        }));
+        let (slow_rewritten, _) =
+            rewrite_dap_server_message_full(slow_raw.as_bytes(), &map, Some(&decompiler), None);
+        assert!(slow_rewritten.is_none());
+
+        // Close pipe so responder thread exits and returns cancelled IDs
+        drop(decompiler);
+        drop(shared_stdin);
+        let cancelled = responder.join().unwrap();
+        assert_eq!(cancelled.len(), 1);
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn smart_launch_detects_object_companion_main_and_monorepo_cwd() {
+        let root = std::env::temp_dir().join(format!("kotlin-dap-smart-{}", std::process::id()));
+        cleanup_dir(&root);
+        let sub = root.join("svc-a");
+        let src_dir = sub.join("src/main/kotlin/com/example");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(sub.join("settings.gradle.kts"), "rootProject.name = \"svc-a\"\n").unwrap();
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        // object App { @JvmStatic fun main } inside monorepo subproject
+        let obj_file = src_dir.join("App.kt");
+        std::fs::write(
+            &obj_file,
+            "package com.example\nobject App {\n    @JvmStatic\n    fun main(args: Array<String>) {}\n}\n",
+        )
+        .unwrap();
+        let launch_obj = encode_lsp(&json!({
+            "seq": 1,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "file": obj_file.to_string_lossy(),
+                "cwd": root.to_string_lossy()
+            }
+        }));
+        let out_obj = rewrite_dap_client_message(launch_obj.as_bytes(), &map).unwrap();
+        assert_eq!(out_obj["arguments"]["mainClass"], "com.example.App");
+        assert_eq!(
+            out_obj["arguments"]["cwd"],
+            sub.to_string_lossy().as_ref()
+        );
+
+        // class Runner { companion object { @JvmStatic fun main } }
+        let comp_file = src_dir.join("Runner.kt");
+        std::fs::write(
+            &comp_file,
+            "package com.example\nclass Runner {\n    companion object {\n        @kotlin.jvm.JvmStatic\n        fun main(args: Array<String>) {}\n    }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            derive_kotlin_main_class(
+                comp_file.to_str().unwrap(),
+                &std::fs::read_to_string(&comp_file).unwrap()
+            )
+            .as_deref(),
+            Some("com.example.Runner")
+        );
+
+        // Single-project cwd (already has settings.gradle.kts) is NOT rewritten
+        let single_launch = encode_lsp(&json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "file": obj_file.to_string_lossy(),
+                "cwd": sub.to_string_lossy(),
+                "mainClass": "com.example.App"
+            }
+        }));
+        assert!(rewrite_dap_client_message(single_launch.as_bytes(), &map).is_none());
+
+        cleanup_dir(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relays_test_mode_launch_to_attach_and_handles_early_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("kotlin-dap-testmode-{}", std::process::id()));
+        cleanup_dir(&root);
+        let src_dir = root.join("src/test/kotlin/com/example");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        let test_file = src_dir.join("DemoTest.kt");
+        std::fs::write(
+            &test_file,
+            "package com.example\nclass DemoTest {\n    @Test fun works() {}\n}\n",
+        )
+        .unwrap();
+
+        let gradlew = root.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            "#!/bin/sh\necho 'Building tests...'\necho 'Listening for transport dt_socket at address: 5005'\nsleep 30\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gradlew, perms).unwrap();
+
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let mock_server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server_port = mock_server.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = mock_server.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = LspReader::new(BufReader::new(sock.try_clone().unwrap()));
+            let raw = reader.read_message().unwrap().unwrap();
+            let req = parse_lsp_content(&raw).unwrap();
+            assert_eq!(req["command"], "attach");
+            assert_eq!(req["seq"], 42);
+            assert_eq!(req["arguments"]["hostName"], "127.0.0.1");
+            assert!(req["arguments"]["port"].as_u64().unwrap() > 0);
+
+            let resp = encode_lsp(&json!({
+                "seq": 100,
+                "request_seq": 42,
+                "type": "response",
+                "success": true,
+                "command": "attach"
+            }));
+            write_raw(&mut sock, resp.as_bytes()).unwrap();
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let relay_port = spawn_one_shot_relay(
+            server_port,
+            map.clone(),
+            None,
+            Arc::clone(&shutdown),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let launch_req = encode_lsp(&json!({
+            "seq": 42,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "testMode": true,
+                "file": test_file.to_string_lossy(),
+                "cwd": root.to_string_lossy(),
+                "testClass": "DemoTest",
+                "testMethod": "works"
+            }
+        }));
+        write_raw(&mut client, launch_req.as_bytes()).unwrap();
+
+        let mut reader = LspReader::new(BufReader::new(client.try_clone().unwrap()));
+        let mut saw_output = false;
+        let launch_reply = loop {
+            let raw = reader.read_message().unwrap().unwrap();
+            let msg = parse_lsp_content(&raw).unwrap();
+            if msg["type"] == "event" && msg["event"] == "output" {
+                saw_output = true;
+                continue;
+            }
+            break msg;
+        };
+        assert!(saw_output, "expected live DAP output events from test runner");
+        assert_eq!(launch_reply["type"], "response");
+        assert_eq!(launch_reply["request_seq"], 42);
+        assert_eq!(launch_reply["command"], "launch");
+        assert_eq!(launch_reply["success"], true);
+
+        drop(reader);
+        drop(client);
+        srv.join().unwrap();
+
+        // Failure path: ./gradlew exits immediately with compile error -> relay replies directly
+        std::fs::write(&gradlew, "#!/bin/sh\necho 'Compilation failed' >&2\nexit 1\n").unwrap();
+        let mock_server2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server_port2 = mock_server2.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            let (sock, _) = mock_server2.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = LspReader::new(BufReader::new(sock));
+            // Server must NOT receive any attach request on early failure
+            assert!(reader.read_message().unwrap().is_none());
+        });
+
+        let relay_port2 = spawn_one_shot_relay(
+            server_port2,
+            map,
+            None,
+            shutdown,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut client2 = TcpStream::connect(("127.0.0.1", relay_port2)).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_raw(&mut client2, launch_req.as_bytes()).unwrap();
+
+        let mut reader2 = LspReader::new(BufReader::new(client2.try_clone().unwrap()));
+        let err_reply = loop {
+            let raw = reader2.read_message().unwrap().unwrap();
+            let msg = parse_lsp_content(&raw).unwrap();
+            if msg["type"] == "event" && msg["event"] == "output" {
+                continue;
+            }
+            break msg;
+        };
+        assert_eq!(err_reply["type"], "response");
+        assert_eq!(err_reply["request_seq"], 42);
+        assert_eq!(err_reply["command"], "launch");
+        assert_eq!(err_reply["success"], false);
+        let err_msg = err_reply["message"].as_str().unwrap();
+        assert!(err_msg.contains("before JDWP debugger became ready"), "got: {err_msg}");
+        assert!(err_msg.contains("Compilation failed"), "got: {err_msg}");
+
+        drop(reader2);
+        drop(client2);
+        srv2.join().unwrap();
         cleanup_dir(&root);
     }
 }

@@ -562,9 +562,11 @@ fn handle_start_debug_session(stream: &mut TcpStream, ctx: &BridgeContext) {
         return;
     };
 
+    let decompiler = dap_relay::DapDecompiler::new(Arc::clone(&ctx.stdin), Arc::clone(&ctx.pending));
     match dap_relay::spawn_one_shot_relay(
         real_port,
         ctx.uri_map.clone(),
+        Some(decompiler),
         Arc::clone(&ctx.shutdown),
         DEFAULT_ACCEPT_TIMEOUT,
     ) {
