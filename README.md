@@ -41,7 +41,7 @@ The full list of workspace configuration options can be found
 
 #### Configuration
 
-To use Kotlin LSP instead of the Kotlin Language Server, you must explicity enable it in your `settings.json`:
+To use Kotlin LSP instead of the Kotlin Language Server, you must explicitly enable it in your `settings.json`:
 
 ```json
 {
@@ -53,19 +53,71 @@ To use Kotlin LSP instead of the Kotlin Language Server, you must explicity enab
 }
 ```
 
-It will be downloaded and updated automatically when enabled, however, you can use a manually installed version by setting the path to the `kotlin-lsp.sh` script in the release assets:
+The extension will pick up `kotlin-lsp` on your `PATH` (for example via Homebrew) or download and update `kotlin-lsp` automatically. When launched through the extension, `kotlin-lsp` is wrapped by `kotlin-lsp-proxy` to enable Go-to-Definition and Hover into library JARs, JDK sources, and decompiled `.class` / `.kotlin_builtins` files.
+
+##### Inlay Hints
+
+When Zed's inlay hints are enabled (`"inlay_hints": { "enabled": true }`), the extension enables parameter and type hints by default (`jetbrains.kotlin.hints.parameters`, `jetbrains.kotlin.hints.type.variable`, `jetbrains.kotlin.hints.type.property`, and `jetbrains.kotlin.hints.type.function.return`). You can override any setting using either nested JSON or flat VS Code–style dotted keys:
 
 ```json
 {
+  "inlay_hints": {
+    "enabled": true
+  },
   "lsp": {
     "kotlin-lsp": {
-      "binary": {
-        "path": "path/to/kotlin-lsp.sh",
-        "arguments": [ "--stdio" ]
+      "settings": {
+        "jetbrains.kotlin.hints.parameters": false,
+        "jetbrains.kotlin.hints.type.variable": true
       }
     }
   }
 }
 ```
 
-Note that the `kotlin-lsp.sh` script expects to be run from within the unzipped release zip file, and should not be moved elsewhere.
+##### JVM Options, Arguments & Environment Variables
+
+You can pass JVM flags via `settings.jvm_args` (appended to `IJ_JAVA_OPTIONS` without overwriting existing options), extra server flags via `binary.arguments` (`--stdio` is prepended automatically unless you specify `--stdio`, `--socket`, or `--unix-socket`), and environment variables via `binary.env` (such as `JAVA_HOME`, `IJ_JAVA_OPTIONS`, or `KOTLIN_LSP_PROXY_CACHED_DOC_MODE`):
+
+```json
+{
+  "lsp": {
+    "kotlin-lsp": {
+      "binary": {
+        "arguments": ["--log-level=INFO"],
+        "env": {
+          "JAVA_HOME": "/path/to/jdk"
+        }
+      },
+      "settings": {
+        "jvm_args": ["-Xmx4g"],
+        "proxy_path": "~/path/to/kotlin-lsp-proxy"
+      }
+    }
+  }
+}
+```
+
+`settings.proxy_path` is optional and overrides the auto-downloaded `kotlin-lsp-proxy` binary (useful when testing a local build).
+
+##### Manual Binary Override
+
+To use a manually extracted release without putting `kotlin-lsp` on your `PATH`, point `binary.path` to `bin/intellij-server` inside the extracted archive:
+
+```json
+{
+  "lsp": {
+    "kotlin-lsp": {
+      "binary": {
+        "path": "/path/to/kotlin-server/bin/intellij-server",
+        "arguments": ["--stdio"],
+        "env": {
+          "IJ_JAVA_OPTIONS": "-Xmx4g"
+        }
+      }
+    }
+  }
+}
+```
+
+Note that setting `lsp.kotlin-lsp.binary.path` causes Zed to launch `intellij-server` directly, bypassing `kotlin-lsp-proxy` and `settings.jvm_args` (so `--stdio` must be included in `binary.arguments` and JVM options in `binary.env.IJ_JAVA_OPTIONS`). To keep `kotlin-lsp-proxy` active with a local install, place `kotlin-lsp` on your `PATH` instead of setting `binary.path`.
