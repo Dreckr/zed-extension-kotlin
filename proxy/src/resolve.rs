@@ -212,7 +212,9 @@ pub fn parse_decompile_result(msg: &Value) -> Option<(String, Option<String>)> {
 }
 
 fn is_jrt_uri(uri: &str) -> bool {
-    uri.len() >= 4 && uri[..4].eq_ignore_ascii_case("jrt:")
+    uri.as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"jrt:"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,6 +629,15 @@ mod tests {
 
         assert_eq!(
             resolve_uri_sync("file:///workspace/Main.kt", &map),
+            SyncResolve::Unchanged
+        );
+        // Non-ASCII / multi-byte UTF-8 URIs straddling byte index 4 must not panic
+        assert_eq!(
+            resolve_uri_sync("a🦀b/Main.kt", &map),
+            SyncResolve::Unchanged
+        );
+        assert_eq!(
+            resolve_uri_sync("日本語.kt", &map),
             SyncResolve::Unchanged
         );
         assert!(matches!(

@@ -380,8 +380,8 @@ fn main() {
     alive.store(false, Ordering::Relaxed);
     let _ = shared_stdin.lock().unwrap().take();
     pending.clear();
-    let _ = stdout_thread.join();
     decompile.shutdown();
+    let _ = stdout_thread.join();
     lsp_info!("kotlin-lsp process exited: {status:?}");
     output.shutdown();
 }

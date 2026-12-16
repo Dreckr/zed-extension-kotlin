@@ -176,11 +176,12 @@ impl DecompileCoordinator {
     }
 
     pub fn cancel_request(&self, request_id: &Value) -> bool {
-        let removed_token = self.inner.active.lock().unwrap().remove(request_id);
-        let Some(token) = removed_token else {
+        let mut active = self.inner.active.lock().unwrap();
+        let Some(token) = active.remove(request_id) else {
             return false;
         };
         self.inner.cancelled.lock().unwrap().insert(token);
+        drop(active);
         self.inner
             .output
             .send_value(&request_cancelled_response(request_id));
@@ -337,6 +338,11 @@ fn decompile_uri_deduped(inner: &CoordinatorInner, raw_uri: &str) -> Option<Stri
         if let Some(existing) = map.get(raw_uri) {
             (Arc::clone(existing), false)
         } else {
+            // Re-check cache while holding `in_flight` lock to close the TOCTOU window
+            // where a leader just finished caching and removed its in-flight entry.
+            if let Some(cached) = inner.uri_map.lookup_cached_decompiled(raw_uri) {
+                return Some(cached);
+            }
             let created: InFlightEntry = Arc::new((Mutex::new(None), Condvar::new()));
             map.insert(raw_uri.to_string(), Arc::clone(&created));
             (created, true)
@@ -373,6 +379,10 @@ fn decompile_uri_deduped(inner: &CoordinatorInner, raw_uri: &str) -> Option<Stri
 
 fn invoke_decompile_command(inner: &CoordinatorInner, raw_uri: &str) -> Option<String> {
     let (proxy_id, rx) = inner.pending.register();
+    if is_shutdown(inner) {
+        inner.pending.remove(&proxy_id);
+        return None;
+    }
     let request = json!({
         "jsonrpc": "2.0",
         "id": proxy_id,
@@ -835,6 +845,66 @@ mod tests {
         let second = both.iter().find(|m| m["id"] == 2).unwrap();
         let u = second["result"][0]["uri"].as_str().unwrap();
         assert!(u.starts_with("file://") && u.ends_with(".kt"));
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn shutdown_unblocks_blocked_worker_immediately_without_waiting_full_timeout() {
+        let root = std::env::temp_dir().join(format!("kotlin-dec-6-{}", std::process::id()));
+        cleanup_dir(&root);
+        let uri_map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let pending = Arc::new(PendingResponses::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        // Mock never completes the pending response (simulates hung/exiting server)
+        struct BlackholeStdin(Arc<AtomicUsize>);
+        impl Write for BlackholeStdin {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.windows(9).any(|w| w == b"decompile") {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let stdin: SharedStdin = Arc::new(Mutex::new(Some(Box::new(BlackholeStdin(Arc::clone(&calls))))));
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let output = Output::start_with_writer(Box::new(SharedBuf(Arc::clone(&out_buf))));
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let coord = DecompileCoordinator::with_limits(
+            stdin,
+            Arc::clone(&pending),
+            uri_map,
+            output.clone(),
+            active,
+            Duration::from_secs(30),
+            10,
+            Duration::from_secs(2),
+        );
+
+        coord.submit(RewriteJob {
+            request_id: json!(99),
+            token: 1,
+            kind: ResponseRewriteKind::Locations,
+            msg: json!({"jsonrpc":"2.0","id":99,"result":[{"uri":"jar:///hung.jar!/p/Hung.class"}]}),
+            priority: Priority::High,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let t0 = Instant::now();
+        coord.shutdown();
+        output.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown blocked for {:?}",
+            t0.elapsed()
+        );
 
         cleanup_dir(&root);
     }
