@@ -23,6 +23,7 @@ mod output;
 mod pending;
 mod platform;
 mod resolve;
+mod test_runner;
 mod uri_map;
 
 use bridge::BridgeServer;
