@@ -123,6 +123,27 @@ When enabled, the following `Kotlin LSP: ...` actions appear in the Code Actions
 - **Kotlin LSP: Clear Decompiled Source Cache** (clears cached files under `<temp>/kotlin-lsp-sources/`)
 - **Kotlin LSP: Server Status** (`intellij/serverStatus`)
 
+##### Monorepos & Nested Projects
+
+When opening a monorepo root that has no build system directly at its root, `kotlin-lsp-proxy` automatically discovers nested Gradle (`settings.gradle(.kts)` / `build.gradle(.kts)`) and Maven (`pom.xml`) projects lazily as you open Kotlin files inside them, and dynamically imports them into `kotlin-lsp` without restarting the server.
+
+To pin exact subprojects up front instead of using automatic discovery, configure `initialization_options.projects` in your project's `.zed/settings.json`:
+
+```json
+{
+  "lsp": {
+    "kotlin-lsp": {
+      "initialization_options": {
+        "projects": [
+          { "type": "gradle", "path": "file:///path/to/monorepo/service-a" },
+          { "type": "maven", "path": "file:///path/to/monorepo/service-b" }
+        ]
+      }
+    }
+  }
+}
+```
+
 ##### Manual Binary Override
 
 To use a manually extracted release without putting `kotlin-lsp` on your `PATH`, point `binary.path` to `bin/intellij-server` (or `bin/intellij-server.exe` on Windows) inside the extracted archive:
