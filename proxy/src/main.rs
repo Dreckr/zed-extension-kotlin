@@ -11,6 +11,7 @@
 
 #[macro_use]
 mod log;
+mod decompile;
 mod lsp;
 mod output;
 mod pending;
