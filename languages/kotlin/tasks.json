@@ -50,6 +50,13 @@
     "shell": { "with_arguments": { "program": "/bin/sh", "args": ["-c"] } }
   },
   {
+    "label": "test current module",
+    "command": "rel=$(printf '%s' \"$ZED_RELATIVE_FILE\" | tr '\\\\' '/'); dir=$(dirname \"$rel\"); g_root=\"\"; g_mod=\"\"; m_root=\"\"; m_mod=\"\"; while [ -n \"$dir\" ]; do if [ -z \"$g_mod\" ] && { [ -f \"$dir/build.gradle.kts\" ] || [ -f \"$dir/build.gradle\" ]; }; then g_mod=\"$dir\"; fi; if [ -f \"$dir/gradlew\" ] || [ -f \"$dir/settings.gradle.kts\" ] || [ -f \"$dir/settings.gradle\" ]; then g_root=\"$dir\"; break; fi; if [ -f \"$dir/pom.xml\" ]; then m_root=\"$dir\"; [ -z \"$m_mod\" ] && m_mod=\"$dir\"; fi; [ \"$dir\" = \".\" ] || [ \"$dir\" = \"/\" ] && break; next=$(dirname \"$dir\"); [ \"$next\" = \"$dir\" ] && break; dir=\"$next\"; done; if [ -z \"$g_root\" ] && [ -n \"$g_mod\" ] && [ -z \"$m_root\" ]; then g_root=\"$g_mod\"; fi; if [ -n \"$g_root\" ]; then gcmd=\"gradle\"; [ -f \"$g_root/gradlew\" ] && gcmd=\"./gradlew\"; sub=\"\"; if [ -n \"$g_mod\" ] && [ \"$g_mod\" != \"$g_root\" ]; then if [ \"$g_root\" = \".\" ]; then sub=$(printf '%s' \"$g_mod\" | tr '/' ':'); else sub=$(printf '%s' \"${g_mod#$g_root/}\" | tr '/' ':'); fi; fi; cd \"$g_root\" && if [ -n \"$sub\" ]; then \"$gcmd\" \":$sub:test\"; else \"$gcmd\" test; fi; elif [ -n \"$m_root\" ]; then mvncmd=\"mvn\"; [ -f \"$m_root/mvnw\" ] && mvncmd=\"./mvnw\"; sub=\"\"; if [ -n \"$m_mod\" ] && [ \"$m_mod\" != \"$m_root\" ]; then if [ \"$m_root\" = \".\" ]; then sub=\"$m_mod\"; else sub=\"${m_mod#$m_root/}\"; fi; fi; cd \"$m_root\" && if [ -n \"$sub\" ]; then \"$mvncmd\" -pl \"$sub\" test; else \"$mvncmd\" test; fi; else >&2 echo 'No build system found'; exit 1; fi;",
+    "use_new_terminal": false,
+    "reveal": "always",
+    "shell": { "with_arguments": { "program": "/bin/sh", "args": ["-c"] } }
+  },
+  {
     "label": "run all tests",
     "command": "if [ -f gradlew ]; then ./gradlew test; elif [ -f pom.xml ]; then mvncmd=\"mvn\"; [ -f mvnw ] && mvncmd=\"./mvnw\"; \"$mvncmd\" test; else >&2 echo 'No build system found'; exit 1; fi;",
     "use_new_terminal": false,
