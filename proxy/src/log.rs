@@ -3,9 +3,15 @@
 #![allow(dead_code, unused_macros)]
 
 use serde::Serialize;
-use std::io::{self, Write};
+use std::sync::OnceLock;
 
-use crate::lsp::encode_lsp;
+use crate::output::Output;
+
+static OUTPUT: OnceLock<Output> = OnceLock::new();
+
+pub fn init(output: Output) {
+    let _ = OUTPUT.set(output);
+}
 
 mod message_type {
     pub const ERROR: u8 = 1;
@@ -36,10 +42,19 @@ fn send_log_message(level: u8, message: &str) {
         },
     };
 
-    let encoded = encode_lsp(&notification);
-    let mut w = io::stdout().lock();
-    let _ = w.write_all(encoded.as_bytes());
-    let _ = w.flush();
+    if let Some(output) = OUTPUT.get() {
+        output.send_value(&notification);
+        return;
+    }
+
+    #[cfg(not(test))]
+    {
+        use std::io::{self, Write};
+        let encoded = crate::lsp::encode_lsp(&notification);
+        let mut w = io::stdout().lock();
+        let _ = w.write_all(encoded.as_bytes());
+        let _ = w.flush();
+    }
 }
 
 pub fn error(message: &str) {

@@ -79,7 +79,7 @@ pub fn encode_lsp(value: &impl Serialize) -> String {
     format!("{CONTENT_LENGTH}: {}\r\n\r\n{json}", json.len())
 }
 
-pub fn write_raw(w: &mut impl Write, raw: &[u8]) -> io::Result<()> {
+pub fn write_raw(w: &mut (impl Write + ?Sized), raw: &[u8]) -> io::Result<()> {
     w.write_all(raw)?;
     w.flush()
 }

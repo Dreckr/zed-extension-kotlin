@@ -12,6 +12,8 @@
 #[macro_use]
 mod log;
 mod lsp;
+mod output;
+mod pending;
 mod platform;
 mod resolve;
 mod uri_map;
