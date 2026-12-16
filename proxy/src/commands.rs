@@ -1191,10 +1191,6 @@ mod tests {
         monorepo.configure_from_initialize(&json!({
             "workspaceFolders": [{"uri": crate::uri_map::path_to_file_uri(&dir), "name": "mono"}]
         }));
-        assert!(monorepo.note_opened_uri(
-            &crate::uri_map::path_to_file_uri(&svc.join("src/App.kt")),
-            "kotlin-lsp-sources"
-        ));
 
         let runner = CommandRunner::new(
             Arc::clone(&shared_stdin),
@@ -1204,6 +1200,18 @@ mod tests {
             Arc::new(Mutex::new(None)),
         )
         .with_monorepo(monorepo.clone());
+
+        // Active monorepo with 0 discovered projects -> sends {}
+        runner.execute(json!(400), ProxyCommand::ReimportProject);
+        let empty_chunk = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let empty_sent = read_all_messages(&empty_chunk);
+        assert_eq!(empty_sent[0]["method"], "intellij/reloadWorkspace");
+        assert_eq!(empty_sent[0]["params"], json!({}));
+        let id0 = empty_sent[0]["id"].as_str().unwrap().to_string();
+        pending.complete(&id0, json!({"jsonrpc": "2.0", "id": id0, "result": null}));
+
+        // After discovering svc-a -> preserves initializationOptions.projects
+        assert!(monorepo.note_opened_uri(&crate::uri_map::path_to_file_uri(&svc.join("src/App.kt"))));
 
         runner.execute(json!(401), ProxyCommand::ReimportProject);
         let chunk = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();

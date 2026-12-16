@@ -229,8 +229,10 @@ fn handle_client_message(
             .pointer("/params/textDocument/uri")
             .and_then(Value::as_str)
         {
-            if let Some(monorepo) = &state.monorepo {
-                monorepo.note_opened_uri(uri, state.uri_map.cache_marker());
+            if !state.uri_map.is_cached_file_uri(uri) {
+                if let Some(monorepo) = &state.monorepo {
+                    monorepo.note_opened_uri(uri);
+                }
             }
         }
     }
@@ -1352,7 +1354,82 @@ mod tests {
         let id = req["id"].as_str().unwrap().to_string();
         pending.complete(&id, json!({"jsonrpc": "2.0", "id": id, "result": null}));
 
+        // Cached file didOpen must be ignored by monorepo discovery (even if under cache dir)
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(cache_dir.join("sub")).unwrap();
+        std::fs::write(cache_dir.join("settings.gradle.kts"), "").unwrap();
+        let cached_file = cache_dir.join("sub/Decompiled.kt");
+        std::fs::write(&cached_file, "class Decompiled").unwrap();
+        let cached_did_open = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri_map::path_to_file_uri(&cached_file),
+                    "languageId": "kotlin",
+                    "version": 1,
+                    "text": "class Decompiled"
+                }
+            }
+        }));
+        let _ = handle_client_message(
+            cached_did_open.as_bytes(),
+            &state,
+            |_| false,
+            CachedDocMode::RewriteToArchive,
+        );
+        // Should still have only the 1 discovered project (svc-a), not cache_dir
+        let rp = monorepo.reload_params().unwrap();
+        assert_eq!(
+            rp["initializationOptions"]["projects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Inactive MonorepoManager preserves zero-parse fast path on showMessage and didOpen
+        let repo_dir = dir.join("normal-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("settings.gradle.kts"), "").unwrap();
+        let inactive_mono = MonorepoManager::new(
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&pending),
+            output.clone(),
+        );
+        let inactive_state = ProxyState::new(Arc::clone(&pending), UriMap::new(dir.join("cache2")))
+            .with_monorepo(inactive_mono.clone());
+        let init_normal = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "workspaceFolders": [{"uri": uri_map::path_to_file_uri(&repo_dir), "name": "repo"}]
+            }
+        }));
+        let _ = handle_client_message(
+            init_normal.as_bytes(),
+            &inactive_state,
+            |_| false,
+            CachedDocMode::RewriteToArchive,
+        );
+        *inactive_state.initialize_id.lock().unwrap() = None;
+        assert!(!inactive_mono.is_active());
+        assert!(!inactive_state.needs_server_response_parse(skipped.as_bytes()));
+        // Deliberately invalid JSON containing textDocument/didOpen stays Raw without parsing
+        let bad_did_open = b"Content-Length: 42\r\n\r\n{\"method\":\"textDocument/didOpen\",INVALID!}";
+        assert!(matches!(
+            handle_client_message(
+                bad_did_open,
+                &inactive_state,
+                |_| false,
+                CachedDocMode::RewriteToArchive
+            ),
+            ClientAction::Raw
+        ));
+
         monorepo.shutdown();
+        inactive_mono.shutdown();
         output.shutdown();
         cleanup_dir(&dir);
     }

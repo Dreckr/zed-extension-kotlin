@@ -125,7 +125,7 @@ When enabled, the following `Kotlin LSP: ...` actions appear in the Code Actions
 
 ##### Monorepos & Nested Projects
 
-When opening a monorepo root that has no build system directly at its root, `kotlin-lsp-proxy` automatically discovers nested Gradle (`settings.gradle(.kts)` / `build.gradle(.kts)`) and Maven (`pom.xml`) projects lazily as you open Kotlin files inside them, and dynamically imports them into `kotlin-lsp` without restarting the server.
+When opening a monorepo root that has no build system directly at its root, `kotlin-lsp-proxy` automatically discovers nested Gradle (`settings.gradle(.kts)` / `build.gradle(.kts)`) and Maven (`pom.xml`) projects lazily as you open Kotlin files inside them, and dynamically imports them into `kotlin-lsp` without restarting the server. (Setting `binary.path` bypasses `kotlin-lsp-proxy`, and Bazel/Amper subprojects can be configured explicitly below.)
 
 To pin exact subprojects up front instead of using automatic discovery, configure `initialization_options.projects` in your project's `.zed/settings.json`:
 

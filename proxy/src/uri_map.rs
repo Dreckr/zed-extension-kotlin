@@ -435,10 +435,30 @@ pub fn path_to_file_uri(path: &Path) -> String {
 }
 
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
+    let rest = uri
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])?;
+    let rest = if let Some(after_host) = rest
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("localhost"))
+        .map(|_| &rest[9..])
+        .filter(|tail| tail.starts_with('/'))
+    {
+        after_host
+    } else {
+        rest
+    };
     let decoded = percent_decode(rest);
     #[cfg(windows)]
     {
+        if !decoded.starts_with('/') {
+            let bytes = decoded.as_bytes();
+            let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+            if !is_drive && !decoded.is_empty() {
+                return Some(PathBuf::from(format!(r"\\{}", decoded.replace('/', r"\"))));
+            }
+        }
         let trimmed = decoded
             .strip_prefix('/')
             .filter(|s| s.as_bytes().get(1) == Some(&b':'))
@@ -735,6 +755,36 @@ mod tests {
             th.join().unwrap();
         }
         let _ = map.clear_cache().unwrap();
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn parses_case_insensitive_and_localhost_file_uris_and_checks_cache_prefix() {
+        assert_eq!(
+            file_uri_to_path("FILE:///Users/dev/my%20app/Main.kt"),
+            Some(PathBuf::from("/Users/dev/my app/Main.kt"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/Users/dev/Main.kt"),
+            Some(PathBuf::from("/Users/dev/Main.kt"))
+        );
+        assert_eq!(
+            file_uri_to_path("FILE://LOCALHOST/Users/dev/Main.kt"),
+            Some(PathBuf::from("/Users/dev/Main.kt"))
+        );
+        assert_eq!(file_uri_to_path("jar:///a.jar!/B.kt"), None);
+
+        let root = env::temp_dir().join(format!("kotlin-lsp-iscached-{}", std::process::id()));
+        cleanup_dir(&root);
+        let cache = root.join("kotlin-lsp-sources");
+        fs::create_dir_all(&cache).unwrap();
+        let map = UriMap::new(cache.clone());
+
+        assert!(map.is_cached_file_uri(&path_to_file_uri(&cache.join("Foo-123.kt"))));
+        // A real workspace directory whose name happens to contain "kotlin-lsp-sources" is NOT cached
+        assert!(!map.is_cached_file_uri(&path_to_file_uri(
+            &root.join("repo/kotlin-lsp-sources/Main.kt")
+        )));
         cleanup_dir(&root);
     }
 }
