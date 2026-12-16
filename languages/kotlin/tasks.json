@@ -31,6 +31,13 @@
     "shell": { "with_arguments": { "program": "/bin/sh", "args": ["-c"] } }
   },
   {
+    "label": "test current file ($ZED_STEM)",
+    "command": "pkg=$(sed -n 's/^[[:space:]]*package[[:space:]]\\{1,\\}\\([^[:space:];/]*\\).*/\\1/p' \"$ZED_FILE\" | head -n 1 | tr -d '\\r'); fqn=\"$ZED_STEM\"; [ -n \"$pkg\" ] && fqn=\"$pkg.$ZED_STEM\"; rel=$(printf '%s' \"$ZED_RELATIVE_FILE\" | tr '\\\\' '/'); if [ -f gradlew ]; then dir=$(dirname \"$rel\"); mod=\"\"; while [ \"$dir\" != \".\" ] && [ \"$dir\" != \"/\" ] && [ -n \"$dir\" ]; do if [ -f \"$dir/build.gradle.kts\" ] || [ -f \"$dir/build.gradle\" ]; then mod=$(printf '%s' \"$dir\" | tr '/' ':'); break; fi; next=$(dirname \"$dir\"); [ \"$next\" = \"$dir\" ] && break; dir=\"$next\"; done; if [ -n \"$mod\" ]; then ./gradlew \":$mod:test\" --tests \"$fqn\"; else ./gradlew test --tests \"$fqn\"; fi; elif [ -f pom.xml ]; then mvncmd=\"mvn\"; [ -f mvnw ] && mvncmd=\"./mvnw\"; dir=$(dirname \"$rel\"); mod=\"\"; while [ \"$dir\" != \".\" ] && [ \"$dir\" != \"/\" ] && [ -n \"$dir\" ]; do if [ -f \"$dir/pom.xml\" ]; then mod=\"$dir\"; break; fi; next=$(dirname \"$dir\"); [ \"$next\" = \"$dir\" ] && break; dir=\"$next\"; done; if [ -n \"$mod\" ]; then \"$mvncmd\" -pl \"$mod\" test -Dtest=\"$fqn\"; else \"$mvncmd\" test -Dtest=\"$fqn\"; fi; else >&2 echo 'No build system found'; exit 1; fi;",
+    "use_new_terminal": false,
+    "reveal": "always",
+    "shell": { "with_arguments": { "program": "/bin/sh", "args": ["-c"] } }
+  },
+  {
     "label": "run all tests",
     "command": "if [ -f gradlew ]; then ./gradlew test; elif [ -f pom.xml ]; then mvncmd=\"mvn\"; [ -f mvnw ] && mvncmd=\"./mvnw\"; \"$mvncmd\" test; else >&2 echo 'No build system found'; exit 1; fi;",
     "use_new_terminal": false,
