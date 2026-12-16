@@ -22,16 +22,21 @@ mod platform;
 mod resolve;
 mod uri_map;
 
+use commands::{
+    augment_initialize_response, extract_workspace_root, inject_code_actions,
+    is_proxy_code_action_resolve, should_inject_code_actions, translate_server_notification,
+    CommandRunner, NotificationTranslation, ProxyCommand,
+};
 use decompile::{ActiveRewrites, DecompileCoordinator, Priority, RewriteJob, SharedStdin};
 use lsp::{contains_subslice, encode_lsp, parse_lsp_content, raw_has_id, write_raw, LspReader};
 use output::Output;
-use pending::PendingResponses;
+use pending::{PendingResponses, PROXY_ID_PREFIX};
 use platform::spawn_parent_monitor;
 use resolve::{
     collect_decompile_uris, response_rewrite_kind, rewrite_request_uris, rewrite_response,
     route_notification, CachedDocMode, NotificationAction, ResponseRewriteKind,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env,
@@ -53,21 +58,48 @@ struct ProxyState {
     tracked: Mutex<HashMap<Value, ResponseRewriteKind>>,
     initialize_id: Mutex<Option<Value>>,
     decompile_supported: AtomicBool,
+    code_actions_enabled: bool,
+    workspace_root: Arc<Mutex<Option<String>>>,
     job_counter: AtomicU64,
     pending: Arc<PendingResponses>,
     uri_map: UriMap,
 }
 
 impl ProxyState {
+    #[cfg(test)]
     fn new(pending: Arc<PendingResponses>, uri_map: UriMap) -> Self {
+        Self::with_code_actions(pending, uri_map, false)
+    }
+
+    fn with_code_actions(
+        pending: Arc<PendingResponses>,
+        uri_map: UriMap,
+        code_actions_enabled: bool,
+    ) -> Self {
         Self {
             tracked: Mutex::new(HashMap::new()),
             initialize_id: Mutex::new(None),
             decompile_supported: AtomicBool::new(true),
+            code_actions_enabled,
+            workspace_root: Arc::new(Mutex::new(None)),
             job_counter: AtomicU64::new(1),
             pending,
             uri_map,
         }
+    }
+
+    fn needs_server_response_parse(&self, raw: &[u8]) -> bool {
+        if contains_subslice(raw, b"intellij/importLog")
+            || contains_subslice(raw, b"intellij/buildOutput")
+        {
+            return true;
+        }
+        if !raw_has_id(raw) {
+            return false;
+        }
+        contains_subslice(raw, PROXY_ID_PREFIX.as_bytes())
+            || self.initialize_id.lock().unwrap().is_some()
+            || !self.tracked.lock().unwrap().is_empty()
     }
 }
 
@@ -76,6 +108,11 @@ enum ClientAction {
     Raw,
     Rewritten(Value),
     Drop,
+    ImmediateResponse(Value),
+    ProxyCommand {
+        request_id: Value,
+        command: ProxyCommand,
+    },
 }
 
 enum ServerAction {
@@ -106,6 +143,40 @@ fn handle_client_message(
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
             if method == "initialize" {
                 *state.initialize_id.lock().unwrap() = Some(id);
+                if let Some(params) = msg.get("params") {
+                    if let Some(root) = extract_workspace_root(params) {
+                        *state.workspace_root.lock().unwrap() = Some(root);
+                    }
+                }
+            } else if state.code_actions_enabled && method == "textDocument/codeAction" {
+                if should_inject_code_actions(&msg) {
+                    state
+                        .tracked
+                        .lock()
+                        .unwrap()
+                        .insert(id, ResponseRewriteKind::CodeActions);
+                }
+            } else if state.code_actions_enabled
+                && method == "codeAction/resolve"
+                && is_proxy_code_action_resolve(&msg)
+            {
+                let result = msg.get("params").cloned().unwrap_or(Value::Null);
+                return ClientAction::ImmediateResponse(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                }));
+            } else if state.code_actions_enabled && method == "workspace/executeCommand" {
+                if let Some(cmd) = msg
+                    .pointer("/params/command")
+                    .and_then(Value::as_str)
+                    .and_then(ProxyCommand::from_id)
+                {
+                    return ClientAction::ProxyCommand {
+                        request_id: id,
+                        command: cmd,
+                    };
+                }
             } else if let Some(kind) = response_rewrite_kind(method) {
                 state.tracked.lock().unwrap().insert(id, kind);
             }
@@ -138,7 +209,7 @@ fn handle_client_message(
 }
 
 fn handle_server_message(raw: &[u8], state: &ProxyState) -> ServerAction {
-    if !raw_has_id(raw) {
+    if !state.needs_server_response_parse(raw) {
         return ServerAction::Raw;
     }
 
@@ -146,9 +217,17 @@ fn handle_server_message(raw: &[u8], state: &ProxyState) -> ServerAction {
         return ServerAction::Raw;
     };
 
-    // Server-to-client requests carry both `"id"` and `"method"` in an independent
-    // ID namespace; never evict a client request with the same ID.
+    // Server-to-client requests/notifications carry `"method"` (requests also carry `"id"`
+    // in an independent namespace; never evict a client request with the same ID).
     if msg.get("method").is_some() {
+        if msg.get("id").is_none() {
+            if let Some(translation) = translate_server_notification(&msg) {
+                return match translation {
+                    NotificationTranslation::Log(log_msg) => ServerAction::Rewritten(log_msg),
+                    NotificationTranslation::Suppress => ServerAction::Consumed,
+                };
+            }
+        }
         return ServerAction::Raw;
     }
 
@@ -172,6 +251,9 @@ fn handle_server_message(raw: &[u8], state: &ProxyState) -> ServerAction {
                 .and_then(Value::as_array)
                 .is_some_and(|cmds| cmds.iter().any(|c| c.as_str() == Some("decompile")));
             state.decompile_supported.store(supported, Ordering::Relaxed);
+            if state.code_actions_enabled && augment_initialize_response(&mut msg) {
+                return ServerAction::Rewritten(msg);
+            }
             return ServerAction::Raw;
         }
     }
@@ -179,6 +261,14 @@ fn handle_server_message(raw: &[u8], state: &ProxyState) -> ServerAction {
     let Some(kind) = state.tracked.lock().unwrap().remove(&id) else {
         return ServerAction::Raw;
     };
+
+    if kind == ResponseRewriteKind::CodeActions {
+        return if inject_code_actions(&mut msg) {
+            ServerAction::Rewritten(msg)
+        } else {
+            ServerAction::Raw
+        };
+    }
 
     if state.decompile_supported.load(Ordering::Relaxed)
         && !collect_decompile_uris(&msg, kind, &state.uri_map).is_empty()
@@ -210,6 +300,15 @@ fn cached_doc_mode() -> CachedDocMode {
         Some("rewrite") => CachedDocMode::RewriteToArchive,
         _ => DEFAULT_CACHED_DOC_MODE,
     }
+}
+
+fn code_actions_enabled() -> bool {
+    env::var("KOTLIN_LSP_PROXY_CODE_ACTIONS")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
 }
 
 fn write_shared_stdin(stdin_writer: &SharedStdin, bytes: &[u8]) -> io::Result<()> {
@@ -278,13 +377,24 @@ fn main() {
     let pending = Arc::new(PendingResponses::new());
     let uri_map = UriMap::default_temp();
     let active: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
-    let state = Arc::new(ProxyState::new(Arc::clone(&pending), uri_map.clone()));
+    let state = Arc::new(ProxyState::with_code_actions(
+        Arc::clone(&pending),
+        uri_map.clone(),
+        code_actions_enabled(),
+    ));
     let decompile = DecompileCoordinator::new(
+        Arc::clone(&shared_stdin),
+        Arc::clone(&pending),
+        uri_map.clone(),
+        output.clone(),
+        active,
+    );
+    let command_runner = CommandRunner::new(
         Arc::clone(&shared_stdin),
         Arc::clone(&pending),
         uri_map,
         output.clone(),
-        active,
+        Arc::clone(&state.workspace_root),
     );
     let mode = cached_doc_mode();
 
@@ -294,6 +404,8 @@ fn main() {
     let client_eof_in = Arc::clone(&client_eof);
     let state_in = Arc::clone(&state);
     let decompile_in = decompile.clone();
+    let commands_in = command_runner.clone();
+    let output_in = output.clone();
     thread::spawn(move || {
         let stdin = io::stdin().lock();
         let mut reader = LspReader::new(BufReader::new(stdin));
@@ -303,7 +415,7 @@ fn main() {
                     let action = handle_client_message(
                         &raw,
                         &state_in,
-                        |id| decompile_in.cancel_request(id),
+                        |id| decompile_in.cancel_request(id) || commands_in.cancel_request(id),
                         mode,
                     );
                     let write_res = match action {
@@ -313,6 +425,17 @@ fn main() {
                             write_shared_stdin(&stdin_writer, encoded.as_bytes())
                         }
                         ClientAction::Drop => Ok(()),
+                        ClientAction::ImmediateResponse(resp) => {
+                            output_in.send_value(&resp);
+                            Ok(())
+                        }
+                        ClientAction::ProxyCommand {
+                            request_id,
+                            command,
+                        } => {
+                            commands_in.execute(request_id, command);
+                            Ok(())
+                        }
                     };
                     if write_res.is_err() {
                         break;
@@ -377,6 +500,7 @@ fn main() {
     let _ = shared_stdin.lock().unwrap().take();
     pending.clear();
     decompile.shutdown();
+    command_runner.shutdown();
     let _ = stdout_thread.join();
     lsp_info!("kotlin-lsp process exited: {status:?}");
     output.shutdown();
@@ -851,5 +975,159 @@ mod tests {
         }
 
         cleanup_dir(&root);
+    }
+
+    #[test]
+    fn code_actions_disabled_by_default_and_opt_in_enables_injection_and_resolve() {
+        let map = UriMap::new(std::env::temp_dir().join("kotlin-lsp-main-ca"));
+
+        // Default (code_actions_enabled = false): initialize and codeAction pass through untouched
+        let disabled = ProxyState::new(Arc::new(PendingResponses::new()), map.clone());
+        let init_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"rootUri": "file:///work/proj"}
+        }));
+        handle_client_message(init_req.as_bytes(), &disabled, |_| false, CachedDocMode::RewriteToArchive);
+        let init_resp = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"capabilities": {"executeCommandProvider": {"commands": ["decompile"]}}}
+        }));
+        assert!(matches!(
+            handle_server_message(init_resp.as_bytes(), &disabled),
+            ServerAction::Raw
+        ));
+        let ca_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {"textDocument": {"uri": "file:///work/proj/Main.kt"}, "range": {}, "context": {"diagnostics": []}}
+        }));
+        handle_client_message(ca_req.as_bytes(), &disabled, |_| false, CachedDocMode::RewriteToArchive);
+        assert!(disabled.tracked.lock().unwrap().is_empty());
+
+        // Opt-in enabled (code_actions_enabled = true)
+        let enabled = ProxyState::with_code_actions(Arc::new(PendingResponses::new()), map, true);
+        handle_client_message(init_req.as_bytes(), &enabled, |_| false, CachedDocMode::RewriteToArchive);
+        assert_eq!(
+            enabled.workspace_root.lock().unwrap().as_deref(),
+            Some("/work/proj")
+        );
+        match handle_server_message(init_resp.as_bytes(), &enabled) {
+            ServerAction::Rewritten(msg) => {
+                let cmds = msg
+                    .pointer("/result/capabilities/executeCommandProvider/commands")
+                    .and_then(Value::as_array)
+                    .unwrap();
+                assert!(cmds.contains(&json!("kotlin-lsp-proxy.reimportProject")));
+                assert!(cmds.contains(&json!("decompile")));
+            }
+            _ => panic!("expected augmented initialize response"),
+        }
+
+        // Unfiltered textDocument/codeAction -> tracked and injected
+        handle_client_message(ca_req.as_bytes(), &enabled, |_| false, CachedDocMode::RewriteToArchive);
+        let ca_resp = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": [{"title": "Organize imports"}]
+        }));
+        match handle_server_message(ca_resp.as_bytes(), &enabled) {
+            ServerAction::Rewritten(msg) => {
+                assert_eq!(msg["result"].as_array().unwrap().len(), 6);
+            }
+            _ => panic!("expected injected code actions"),
+        }
+
+        // Filtered organizeImports -> NOT tracked
+        let org_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/codeAction",
+            "params": {"textDocument": {"uri": "file:///work/proj/Main.kt"}, "range": {}, "context": {"diagnostics": [], "only": ["source.organizeImports"]}}
+        }));
+        handle_client_message(org_req.as_bytes(), &enabled, |_| false, CachedDocMode::RewriteToArchive);
+        assert!(enabled.tracked.lock().unwrap().is_empty());
+
+        // codeAction/resolve on synthetic proxy action -> ImmediateResponse
+        let resolve_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "codeAction/resolve",
+            "params": {"title": "Kotlin LSP: Reimport Project", "command": {"command": "kotlin-lsp-proxy.reimportProject"}}
+        }));
+        match handle_client_message(resolve_req.as_bytes(), &enabled, |_| false, CachedDocMode::RewriteToArchive) {
+            ClientAction::ImmediateResponse(resp) => {
+                assert_eq!(resp["id"], json!(4));
+                assert_eq!(resp["result"]["command"]["command"], "kotlin-lsp-proxy.reimportProject");
+            }
+            other => panic!("expected ImmediateResponse, got {other:?}"),
+        }
+
+        // workspace/executeCommand on proxy command -> ProxyCommand
+        let exec_req = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "workspace/executeCommand",
+            "params": {"command": "kotlin-lsp-proxy.reimportProject", "arguments": []}
+        }));
+        assert_eq!(
+            handle_client_message(exec_req.as_bytes(), &enabled, |_| false, CachedDocMode::RewriteToArchive),
+            ClientAction::ProxyCommand {
+                request_id: json!(5),
+                command: commands::ProxyCommand::ReimportProject
+            }
+        );
+    }
+
+    #[test]
+    fn translates_import_log_and_build_output_in_server_handler() {
+        let state = ProxyState::new(
+            Arc::new(PendingResponses::new()),
+            UriMap::new(std::env::temp_dir().join("kotlin-lsp-main-log")),
+        );
+
+        let import_msg = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "method": "intellij/importLog",
+            "params": {"type": 3, "message": "Gradle sync done"}
+        }));
+        match handle_server_message(import_msg.as_bytes(), &state) {
+            ServerAction::Rewritten(msg) => {
+                assert_eq!(msg["method"], "window/logMessage");
+                assert_eq!(msg["params"]["message"], "[import] Gradle sync done");
+            }
+            _ => panic!("expected Rewritten logMessage"),
+        }
+
+        let blank_build = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "method": "intellij/buildOutput",
+            "params": {"line": "   ", "category": "stdout"}
+        }));
+        assert!(matches!(
+            handle_server_message(blank_build.as_bytes(), &state),
+            ServerAction::Consumed
+        ));
+    }
+
+    #[test]
+    fn zero_parse_fast_path_skips_json_parsing_for_untracked_responses() {
+        let state = ProxyState::new(
+            Arc::new(PendingResponses::new()),
+            UriMap::new(std::env::temp_dir().join("kotlin-lsp-main-fast")),
+        );
+
+        // Deliberately invalid JSON body containing `"id"` when nothing is tracked:
+        // verifies fast path returns Raw without invoking JSON parsing.
+        let body = b"{\"jsonrpc\":\"2.0\",\"id\":999,INVALID_JSON}";
+        let raw = format!("Content-Length: {}\r\n\r\n{}", body.len(), String::from_utf8_lossy(body));
+        assert!(matches!(
+            handle_server_message(raw.as_bytes(), &state),
+            ServerAction::Raw
+        ));
+        assert!(!state.needs_server_response_parse(raw.as_bytes()));
     }
 }

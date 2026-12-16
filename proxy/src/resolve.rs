@@ -120,6 +120,7 @@ pub fn collect_decompile_uris(
                 }
             }
         }
+        ResponseRewriteKind::CodeActions => {}
     }
 
     out
@@ -216,6 +217,7 @@ pub fn rewrite_response_with_extra(
             }
             rewritten
         }
+        ResponseRewriteKind::CodeActions => false,
     }
 }
 
@@ -249,6 +251,7 @@ pub enum ResponseRewriteKind {
     IncomingCalls,
     OutgoingCalls,
     InlayHintResolve,
+    CodeActions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
