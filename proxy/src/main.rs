@@ -14,6 +14,7 @@
 #[macro_use]
 mod log;
 mod commands;
+mod dap_relay;
 mod decompile;
 mod lsp;
 mod output;
