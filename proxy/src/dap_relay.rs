@@ -241,49 +241,141 @@ pub fn rewrite_dap_client_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
 }
 
 pub fn rewrite_dap_server_message(raw: &[u8], uri_map: &UriMap) -> Option<Value> {
-    if !contains_subslice(raw, b"\"stackTrace\"") {
-        return None;
-    }
-    let maybe_archive = contains_subslice_ignore_ascii_case(raw, b"jar:")
+    let maybe_uri = contains_subslice_ignore_ascii_case(raw, b"file://")
+        || contains_subslice_ignore_ascii_case(raw, b"jar:")
         || contains_subslice_ignore_ascii_case(raw, b"jrt:")
         || contains_subslice_ignore_ascii_case(raw, b".jar!/")
         || contains_subslice_ignore_ascii_case(raw, b".zip!/");
-    if !maybe_archive {
+    if !maybe_uri {
         return None;
     }
 
     let mut msg = parse_lsp_content(raw)?;
-    if msg.get("type").and_then(Value::as_str) != Some("response")
-        || msg.get("command").and_then(Value::as_str) != Some("stackTrace")
-    {
-        return None;
-    }
-
-    let frames = msg
-        .pointer_mut("/body/stackFrames")
-        .and_then(Value::as_array_mut)?;
-
+    let msg_type = msg.get("type").and_then(Value::as_str)?;
     let mut rewritten = false;
-    for frame in frames {
-        let Some(source) = frame.get_mut("source").and_then(Value::as_object_mut) else {
-            continue;
-        };
-        let Some(path) = source.get("path").and_then(Value::as_str).map(str::to_owned) else {
-            continue;
-        };
-        if let SyncResolve::Resolved(file_uri) = resolve_uri_sync(&path, uri_map) {
-            if let Some(local_path) = file_uri_to_path(&file_uri) {
-                source.insert(
-                    "path".to_string(),
-                    Value::String(local_path.to_string_lossy().into_owned()),
-                );
-                source.remove("sourceReference");
-                rewritten = true;
+
+    match msg_type {
+        "response" => match msg.get("command").and_then(Value::as_str) {
+            Some("stackTrace") => {
+                if let Some(frames) = msg
+                    .pointer_mut("/body/stackFrames")
+                    .and_then(Value::as_array_mut)
+                {
+                    for frame in frames {
+                        if let Some(source) = frame.get_mut("source").and_then(Value::as_object_mut)
+                        {
+                            rewritten |= rewrite_dap_source_object(source, uri_map);
+                        }
+                    }
+                }
             }
-        }
+            Some("scopes") => {
+                if let Some(scopes) = msg
+                    .pointer_mut("/body/scopes")
+                    .and_then(Value::as_array_mut)
+                {
+                    for scope in scopes {
+                        if let Some(source) = scope.get_mut("source").and_then(Value::as_object_mut)
+                        {
+                            rewritten |= rewrite_dap_source_object(source, uri_map);
+                        }
+                    }
+                }
+            }
+            Some("setBreakpoints" | "setFunctionBreakpoints" | "setExceptionBreakpoints") => {
+                if let Some(bps) = msg
+                    .pointer_mut("/body/breakpoints")
+                    .and_then(Value::as_array_mut)
+                {
+                    for bp in bps {
+                        if let Some(source) = bp.get_mut("source").and_then(Value::as_object_mut) {
+                            rewritten |= rewrite_dap_source_object(source, uri_map);
+                        }
+                    }
+                }
+            }
+            Some("locations") => {
+                if let Some(source) = msg.pointer_mut("/body/source").and_then(Value::as_object_mut)
+                {
+                    rewritten |= rewrite_dap_source_object(source, uri_map);
+                }
+            }
+            Some("loadedSources") => {
+                if let Some(sources) = msg
+                    .pointer_mut("/body/sources")
+                    .and_then(Value::as_array_mut)
+                {
+                    for source in sources.iter_mut().filter_map(Value::as_object_mut) {
+                        rewritten |= rewrite_dap_source_object(source, uri_map);
+                    }
+                }
+            }
+            _ => {}
+        },
+        "event" => match msg.get("event").and_then(Value::as_str) {
+            Some("breakpoint") => {
+                if let Some(source) = msg
+                    .pointer_mut("/body/breakpoint/source")
+                    .and_then(Value::as_object_mut)
+                {
+                    rewritten |= rewrite_dap_source_object(source, uri_map);
+                }
+            }
+            Some("output" | "loadedSource") => {
+                if let Some(source) = msg.pointer_mut("/body/source").and_then(Value::as_object_mut)
+                {
+                    rewritten |= rewrite_dap_source_object(source, uri_map);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
 
     rewritten.then_some(msg)
+}
+
+fn file_uri_to_local_path(raw: &str) -> Option<String> {
+    let rest = raw
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &raw[7..])?;
+    let normalized = if let Some(after_host) = rest
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("localhost"))
+        .map(|_| &rest[9..])
+        .filter(|tail| tail.starts_with('/'))
+    {
+        format!("file://{after_host}")
+    } else {
+        format!("file://{rest}")
+    };
+    let path = file_uri_to_path(&normalized)?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn rewrite_dap_source_object(
+    source: &mut serde_json::Map<String, Value>,
+    uri_map: &UriMap,
+) -> bool {
+    let Some(path) = source.get("path").and_then(Value::as_str).map(str::to_owned) else {
+        return false;
+    };
+    if let Some(local_path) = file_uri_to_local_path(&path) {
+        source.insert("path".to_string(), Value::String(local_path));
+        return true;
+    }
+    if let SyncResolve::Resolved(file_uri) = resolve_uri_sync(&path, uri_map) {
+        if let Some(local_path) = file_uri_to_path(&file_uri) {
+            source.insert(
+                "path".to_string(),
+                Value::String(local_path.to_string_lossy().into_owned()),
+            );
+            source.remove("sourceReference");
+            return true;
+        }
+    }
+    false
 }
 
 fn contains_subslice_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1127,6 +1219,100 @@ mod tests {
         assert_eq!(reply["success"], true);
 
         srv.join().unwrap();
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn rewrites_file_uris_in_stack_trace_breakpoints_scopes_and_events_but_not_variables() {
+        let root = std::env::temp_dir().join(format!("kotlin-dap-fileuri-{}", std::process::id()));
+        cleanup_dir(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        // stackTrace with file:// URI (with percent-encoded space) and file://localhost/
+        let st_raw = encode_lsp(&json!({
+            "seq": 10,
+            "request_seq": 2,
+            "type": "response",
+            "success": true,
+            "command": "stackTrace",
+            "body": {
+                "stackFrames": [
+                    {
+                        "id": 7,
+                        "name": "main",
+                        "line": 12,
+                        "source": {"name": "Main.kt", "path": "file:///Users/dev/my%20proj/Main.kt"}
+                    },
+                    {
+                        "id": 8,
+                        "name": "helper",
+                        "line": 20,
+                        "source": {"name": "Helper.kt", "path": "file://localhost/Users/dev/Helper.kt"}
+                    }
+                ]
+            }
+        }));
+        let st = rewrite_dap_server_message(st_raw.as_bytes(), &map).unwrap();
+        assert_eq!(
+            st["body"]["stackFrames"][0]["source"]["path"],
+            "/Users/dev/my proj/Main.kt"
+        );
+        assert_eq!(
+            st["body"]["stackFrames"][1]["source"]["path"],
+            "/Users/dev/Helper.kt"
+        );
+
+        // breakpoint event
+        let bp_evt_raw = encode_lsp(&json!({
+            "seq": 11,
+            "type": "event",
+            "event": "breakpoint",
+            "body": {
+                "reason": "changed",
+                "breakpoint": {
+                    "id": 1,
+                    "verified": true,
+                    "source": {"name": "Main.kt", "path": "file:///Users/dev/Main.kt"}
+                }
+            }
+        }));
+        let bp_evt = rewrite_dap_server_message(bp_evt_raw.as_bytes(), &map).unwrap();
+        assert_eq!(
+            bp_evt["body"]["breakpoint"]["source"]["path"],
+            "/Users/dev/Main.kt"
+        );
+
+        // scopes response
+        let scopes_raw = encode_lsp(&json!({
+            "seq": 12,
+            "request_seq": 3,
+            "type": "response",
+            "success": true,
+            "command": "scopes",
+            "body": {
+                "scopes": [
+                    {"name": "Locals", "variablesReference": 1, "source": {"path": "file:///Users/dev/Main.kt"}}
+                ]
+            }
+        }));
+        let scopes = rewrite_dap_server_message(scopes_raw.as_bytes(), &map).unwrap();
+        assert_eq!(scopes["body"]["scopes"][0]["source"]["path"], "/Users/dev/Main.kt");
+
+        // variables response whose value happens to contain "file://..." must NOT be rewritten
+        let vars_raw = encode_lsp(&json!({
+            "seq": 13,
+            "request_seq": 4,
+            "type": "response",
+            "success": true,
+            "command": "variables",
+            "body": {
+                "variables": [
+                    {"name": "url", "value": "\"file:///Users/dev/Main.kt\"", "variablesReference": 0}
+                ]
+            }
+        }));
+        assert!(rewrite_dap_server_message(vars_raw.as_bytes(), &map).is_none());
+
         cleanup_dir(&root);
     }
 }
