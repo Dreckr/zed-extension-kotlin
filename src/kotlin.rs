@@ -30,6 +30,9 @@ impl zed::Extension for KotlinExtension {
         language_server_id: &LanguageServerId,
         worktree: &zed::Worktree,
     ) -> zed::Result<zed::Command> {
+        let lsp_settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree).ok();
+        let binary_settings = lsp_settings.as_ref().and_then(|s| s.binary.as_ref());
+
         match language_server_id.as_ref() {
             KotlinLanguageServer::LANGUAGE_SERVER_ID => {
                 let kotlin_language_server = self
@@ -38,10 +41,14 @@ impl zed::Extension for KotlinExtension {
 
                 let binary_path =
                     kotlin_language_server.language_server_binary_path(language_server_id)?;
+                let args = binary_settings
+                    .and_then(|b| b.arguments.clone())
+                    .unwrap_or_default();
+                let env = config::build_plain_env(binary_settings.and_then(|b| b.env.as_ref()));
                 Ok(zed::Command {
                     command: binary_path,
-                    args: vec![],
-                    env: Default::default(),
+                    args,
+                    env,
                 })
             }
             KotlinLSP::LANGUAGE_SERVER_ID => {
@@ -49,9 +56,28 @@ impl zed::Extension for KotlinExtension {
                 let binary_path =
                     kotlin_lsp.language_server_binary_path(language_server_id, worktree)?;
 
-                let configuration = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-                    .ok()
-                    .and_then(|lsp_settings| lsp_settings.settings);
+                let configuration = lsp_settings.as_ref().and_then(|s| s.settings.clone());
+                let binary_env = binary_settings.and_then(|b| b.env.as_ref());
+                let server_args =
+                    config::build_kotlin_lsp_args(binary_settings.and_then(|b| b.arguments.as_deref()));
+
+                let shell_ij_java_options = if config::needs_shell_ij_java_options(
+                    binary_env,
+                    configuration.as_ref(),
+                ) {
+                    worktree
+                        .shell_env()
+                        .into_iter()
+                        .find(|(k, _)| k == "IJ_JAVA_OPTIONS")
+                        .map(|(_, v)| v)
+                } else {
+                    None
+                };
+                let env = config::build_kotlin_lsp_env(
+                    binary_env,
+                    configuration.as_ref(),
+                    shell_ij_java_options.as_deref(),
+                );
 
                 let proxy = self.proxy.get_or_insert_with(Proxy::new);
                 match proxy.language_server_binary_path(
@@ -66,8 +92,8 @@ impl zed::Extension for KotlinExtension {
                         );
                         Ok(zed::Command {
                             command: proxy_path,
-                            args: vec![resolved_binary, "--stdio".to_string()],
-                            env: Default::default(),
+                            args: compose_proxy_command_args(resolved_binary, server_args),
+                            env,
                         })
                     }
                     Err(err) => {
@@ -76,8 +102,8 @@ impl zed::Extension for KotlinExtension {
                         );
                         Ok(zed::Command {
                             command: binary_path,
-                            args: vec!["--stdio".to_string()],
-                            env: Default::default(),
+                            args: server_args,
+                            env,
                         })
                     }
                 }
@@ -88,6 +114,16 @@ impl zed::Extension for KotlinExtension {
         }
     }
 
+    fn language_server_initialization_options(
+        &mut self,
+        language_server_id: &LanguageServerId,
+        worktree: &zed::Worktree,
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(LspSettings::for_worktree(language_server_id.as_ref(), worktree)
+            .ok()
+            .and_then(|lsp_settings| lsp_settings.initialization_options))
+    }
+
     fn language_server_workspace_configuration(
         &mut self,
         language_server_id: &LanguageServerId,
@@ -95,13 +131,28 @@ impl zed::Extension for KotlinExtension {
     ) -> Result<Option<serde_json::Value>> {
         let settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
             .ok()
-            .and_then(|lsp_settings| lsp_settings.settings.clone())
-            .unwrap_or_default();
+            .and_then(|lsp_settings| lsp_settings.settings);
 
-        // todo! test with kotlin-lsp, is "kotlin" key required?
-        Ok(Some(serde_json::json!({
-            "kotlin": settings
-        })))
+        Ok(Some(config::build_workspace_configuration(
+            language_server_id.as_ref(),
+            settings,
+        )))
+    }
+
+    fn label_for_completion(
+        &self,
+        _language_server_id: &LanguageServerId,
+        completion: zed::lsp::Completion,
+    ) -> Option<zed::CodeLabel> {
+        labels::format_completion_label(&completion)
+    }
+
+    fn label_for_symbol(
+        &self,
+        _language_server_id: &LanguageServerId,
+        symbol: zed::lsp::Symbol,
+    ) -> Option<zed::CodeLabel> {
+        labels::format_symbol_label(&symbol)
     }
 }
 
@@ -147,6 +198,13 @@ fn resolve_lsp_binary_arg(binary_path: &str, current_dir: Option<&Path>) -> Stri
         .unwrap_or_else(|| binary_path.to_string())
 }
 
+fn compose_proxy_command_args(resolved_binary: String, server_args: Vec<String>) -> Vec<String> {
+    let mut args = Vec::with_capacity(1 + server_args.len());
+    args.push(resolved_binary);
+    args.extend(server_args);
+    args
+}
+
 zed::register_extension!(KotlinExtension);
 
 #[cfg(test)]
@@ -182,6 +240,17 @@ mod tests {
                 Some(wasi_win_dir)
             ),
             "C:/Users/dev/AppData/Local/Zed/extensions/work/kotlin/kotlin-lsp-262/bin/intellij-server.exe"
+        );
+    }
+
+    #[test]
+    fn composes_proxy_command_args_with_binary_first_then_server_args() {
+        assert_eq!(
+            compose_proxy_command_args(
+                "/opt/bin/kotlin-lsp".to_string(),
+                vec!["--stdio".to_string(), "--log-level=DEBUG".to_string()]
+            ),
+            vec!["/opt/bin/kotlin-lsp", "--stdio", "--log-level=DEBUG"]
         );
     }
 }
