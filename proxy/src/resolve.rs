@@ -111,6 +111,15 @@ pub fn collect_decompile_uris(
                 }
             }
         }
+        ResponseRewriteKind::InlayHintResolve => {
+            if let Some(Value::Array(parts)) = msg.pointer("/result/label") {
+                for part in parts {
+                    if let Some(u) = part.pointer("/location/uri").and_then(Value::as_str) {
+                        visit(u);
+                    }
+                }
+            }
+        }
     }
 
     out
@@ -193,6 +202,20 @@ pub fn rewrite_response_with_extra(
             }
             rewritten
         }
+        ResponseRewriteKind::InlayHintResolve => {
+            let Some(Value::Array(parts)) = msg.pointer_mut("/result/label") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for part in parts {
+                if let Some(loc) = part.get_mut("location") {
+                    if rewrite_object_uri_field(loc, "uri", uri_map, extra) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
     }
 }
 
@@ -225,6 +248,7 @@ pub enum ResponseRewriteKind {
     HierarchyItems,
     IncomingCalls,
     OutgoingCalls,
+    InlayHintResolve,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +278,7 @@ pub fn response_rewrite_kind(method: &str) -> Option<ResponseRewriteKind> {
         | "typeHierarchy/subtypes" => Some(ResponseRewriteKind::HierarchyItems),
         "callHierarchy/incomingCalls" => Some(ResponseRewriteKind::IncomingCalls),
         "callHierarchy/outgoingCalls" => Some(ResponseRewriteKind::OutgoingCalls),
+        "inlayHint/resolve" => Some(ResponseRewriteKind::InlayHintResolve),
         _ => None,
     }
 }
@@ -500,6 +525,11 @@ mod tests {
             response_rewrite_kind("typeHierarchy/supertypes"),
             Some(ResponseRewriteKind::HierarchyItems)
         );
+        assert_eq!(
+            response_rewrite_kind("inlayHint/resolve"),
+            Some(ResponseRewriteKind::InlayHintResolve)
+        );
+        assert_eq!(response_rewrite_kind("textDocument/inlayHint"), None);
         assert_eq!(response_rewrite_kind("textDocument/hover"), None);
     }
 
@@ -689,5 +719,73 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn rewrites_and_collects_inlay_hint_resolve_label_part_locations() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-inlay-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let src_uri = format!("jar://{}!/kotlin/Boolean.kt", jar.to_string_lossy());
+        let cls_uri = format!("jar://{}!/kotlin/Binary.class", jar.to_string_lossy());
+
+        let mut resp = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "result": {
+                "position": {"line": 1, "character": 5},
+                "label": [
+                    {"value": ": "},
+                    {"value": "Boolean", "location": {"uri": src_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 7}}}},
+                    {"value": "<Binary>", "location": {"uri": cls_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}}}}
+                ]
+            }
+        });
+
+        assert_eq!(
+            collect_decompile_uris(&resp, ResponseRewriteKind::InlayHintResolve, &map),
+            vec![cls_uri.clone()]
+        );
+
+        let mut extra = HashMap::new();
+        extra.insert(cls_uri.clone(), "file:///tmp/decompiled/Binary.kt".to_string());
+        assert!(rewrite_response_with_extra(
+            &mut resp,
+            ResponseRewriteKind::InlayHintResolve,
+            &map,
+            &extra
+        ));
+        assert!(resp["result"]["label"][1]["location"]["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("file://"));
+        assert_eq!(
+            resp["result"]["label"][2]["location"]["uri"],
+            "file:///tmp/decompiled/Binary.kt"
+        );
+        assert_eq!(resp["result"]["label"][0]["value"], ": ");
+
+        // Plain string label passes through untouched
+        let mut plain = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "result": {"position": {"line": 1, "character": 5}, "label": ": String"}
+        });
+        assert!(collect_decompile_uris(
+            &plain,
+            ResponseRewriteKind::InlayHintResolve,
+            &map
+        )
+        .is_empty());
+        assert!(!rewrite_response(
+            &mut plain,
+            ResponseRewriteKind::InlayHintResolve,
+            &map
+        ));
+        assert_eq!(plain["result"]["label"], ": String");
+
+        cleanup_dir(&root);
     }
 }

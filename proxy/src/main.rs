@@ -774,4 +774,81 @@ mod tests {
             ClientAction::Drop
         );
     }
+
+    #[test]
+    fn inlay_hint_resolve_routes_sync_rewrite_and_high_priority_decompile() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-main-inlay-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let state = ProxyState::new(
+            Arc::new(PendingResponses::new()),
+            UriMap::new(root.join("kotlin-lsp-sources")),
+        );
+
+        let req_bin = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "inlayHint/resolve",
+            "params": {"position": {"line": 1, "character": 2}, "label": [{"value": "Binary"}]}
+        }));
+        assert_eq!(
+            handle_client_message(
+                req_bin.as_bytes(),
+                &state,
+                |_| false,
+                CachedDocMode::RewriteToArchive
+            ),
+            ClientAction::Raw
+        );
+        let resp_bin = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "position": {"line": 1, "character": 2},
+                "label": [{"value": "Binary", "location": {"uri": "jrt:///opt/jdk!/java.base/java/lang/String.class"}}]
+            }
+        }));
+        match handle_server_message(resp_bin.as_bytes(), &state) {
+            ServerAction::Decompile(job) => {
+                assert_eq!(job.priority, Priority::High);
+                assert_eq!(job.kind, ResponseRewriteKind::InlayHintResolve);
+                assert_eq!(job.request_id, json!(42));
+            }
+            _ => panic!("expected high-priority Decompile for inlayHint/resolve"),
+        }
+
+        let req_src = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "inlayHint/resolve",
+            "params": {"position": {"line": 2, "character": 2}, "label": [{"value": "Boolean"}]}
+        }));
+        handle_client_message(
+            req_src.as_bytes(),
+            &state,
+            |_| false,
+            CachedDocMode::RewriteToArchive,
+        );
+        let src_uri = format!("jar://{}!/kotlin/Boolean.kt", jar.to_string_lossy());
+        let resp_src = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "result": {
+                "position": {"line": 2, "character": 2},
+                "label": [{"value": "Boolean", "location": {"uri": src_uri}}]
+            }
+        }));
+        match handle_server_message(resp_src.as_bytes(), &state) {
+            ServerAction::Rewritten(msg) => {
+                assert!(msg["result"]["label"][0]["location"]["uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("file://"));
+            }
+            _ => panic!("expected sync Rewritten for inlayHint/resolve"),
+        }
+
+        cleanup_dir(&root);
+    }
 }
