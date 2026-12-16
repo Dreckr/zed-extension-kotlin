@@ -144,3 +144,31 @@ To use a manually extracted release without putting `kotlin-lsp` on your `PATH`,
 ```
 
 Note that setting `lsp.kotlin-lsp.binary.path` causes Zed to launch `intellij-server` directly, bypassing `kotlin-lsp-proxy` and `settings.jvm_args` (so `--stdio` must be included in `binary.arguments` and JVM options in `binary.env.IJ_JAVA_OPTIONS`). To keep `kotlin-lsp-proxy` active with a local install, place `kotlin-lsp` on your `PATH` instead of setting `binary.path`.
+
+## Debugging (DAP)
+
+When `kotlin-lsp` is enabled and running through `kotlin-lsp-proxy`, the extension registers a **`Kotlin`** debug adapter powered by IntelliJ's built-in K2 Kotlin/JVM debugger (`start_debug_server`).
+
+Open any Kotlin file in your workspace so `kotlin-lsp` is active, then configure `.zed/debug.json` (or use the Debug panel / `run main` gutter button):
+
+```json
+[
+  {
+    "label": "Debug Main",
+    "adapter": "Kotlin",
+    "request": "launch",
+    "file": "$ZED_FILE",
+    "args": ["--verbose"],
+    "vmArgs": ["-Xmx2g"]
+  },
+  {
+    "label": "Attach JVM (5005)",
+    "adapter": "Kotlin",
+    "request": "attach",
+    "port": 5005
+  }
+]
+```
+
+- **Launch:** Provide `file` (e.g. `$ZED_FILE`; top-level `mainClass` is derived automatically from `package` and `@file:JvmName`) and/or an explicit `mainClass` (for example `com.example.App` when using `companion object { @JvmStatic fun main }`).
+- **Attach (JUnit 5, Kotest, Gradle, Maven, remote JVMs):** Start any JVM or test run with JDWP enabled — for example `./gradlew test --debug-jvm --tests com.example.MySpec` or `./mvnw test -Dmaven.surefire.debug -Dtest=MySpec` — and attach on port `5005`.
