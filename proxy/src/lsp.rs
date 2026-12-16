@@ -84,13 +84,6 @@ pub fn write_raw(w: &mut (impl Write + ?Sized), raw: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-pub fn write_to_stdout(value: &impl Serialize) {
-    let out = encode_lsp(value);
-    let mut w = io::stdout().lock();
-    let _ = w.write_all(out.as_bytes());
-    let _ = w.flush();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -360,7 +360,7 @@ fn decompile_uri_deduped(inner: &CoordinatorInner, raw_uri: &str) -> Option<Stri
             let (next_slot, wait_res) = cv.wait_timeout(slot, remaining).unwrap();
             slot = next_slot;
             if wait_res.timed_out() {
-                return None;
+                break;
             }
         }
         return slot.clone().flatten();
@@ -905,6 +905,132 @@ mod tests {
             "shutdown blocked for {:?}",
             t0.elapsed()
         );
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn workspace_symbol_cap_stops_at_max_without_superseding() {
+        let root = std::env::temp_dir().join(format!("kotlin-dec-cap-{}", std::process::id()));
+        cleanup_dir(&root);
+        let uri_map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let pending = Arc::new(PendingResponses::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stdin = MockLspStdin::new(
+            Arc::clone(&pending),
+            Arc::clone(&calls),
+            Arc::new(|id, uri| {
+                json!({"jsonrpc":"2.0","id":id,"result":{"code":format!("// {uri}"),"language":"kotlin"}})
+            }),
+        );
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let output = Output::start_with_writer(Box::new(SharedBuf(Arc::clone(&out_buf))));
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let coord = DecompileCoordinator::with_limits(
+            stdin,
+            Arc::clone(&pending),
+            uri_map,
+            output.clone(),
+            active,
+            Duration::from_secs(5),
+            10,
+            Duration::from_secs(5),
+        );
+
+        let items: Vec<Value> = (0..12)
+            .map(|i| json!({"name": format!("C{i}"), "location": {"uri": format!("jar:///cap.jar!/p/C{i}.class")}}))
+            .collect();
+        coord.submit(RewriteJob {
+            request_id: json!(201),
+            token: 1,
+            kind: ResponseRewriteKind::WorkspaceSymbols,
+            msg: json!({"jsonrpc":"2.0","id":201,"result":items}),
+            priority: Priority::Low,
+        });
+
+        let msgs = wait_for_responses(&out_buf, 1);
+        coord.shutdown();
+        output.shutdown();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        let arr = msgs[0]["result"].as_array().unwrap();
+        let rewritten_count = arr
+            .iter()
+            .filter(|s| s["location"]["uri"].as_str().unwrap().starts_with("file://"))
+            .count();
+        assert_eq!(rewritten_count, 10);
+        assert_eq!(
+            arr[10]["location"]["uri"].as_str().unwrap(),
+            "jar:///cap.jar!/p/C10.class"
+        );
+        assert_eq!(
+            arr[11]["location"]["uri"].as_str().unwrap(),
+            "jar:///cap.jar!/p/C11.class"
+        );
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn decompile_timeout_cleans_up_pending_and_in_flight_for_subsequent_retry() {
+        let root = std::env::temp_dir().join(format!("kotlin-dec-to-{}", std::process::id()));
+        cleanup_dir(&root);
+        let uri_map = UriMap::new(root.join("kotlin-lsp-sources"));
+        let pending = Arc::new(PendingResponses::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let stdin = MockLspStdin::new(
+            Arc::clone(&pending),
+            Arc::clone(&calls),
+            Arc::new(move |id, _uri| {
+                if calls_bg.load(Ordering::SeqCst) == 1 {
+                    // Exceed the 60ms timeout on first attempt
+                    thread::sleep(Duration::from_millis(150));
+                }
+                json!({"jsonrpc":"2.0","id":id,"result":{"code":"class RetryOk","language":"kotlin"}})
+            }),
+        );
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let output = Output::start_with_writer(Box::new(SharedBuf(Arc::clone(&out_buf))));
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let coord = DecompileCoordinator::with_limits(
+            stdin,
+            Arc::clone(&pending),
+            uri_map,
+            output.clone(),
+            active,
+            Duration::from_millis(60),
+            10,
+            Duration::from_secs(2),
+        );
+
+        let raw_uri = "jar:///opt/libs/timeout.jar!/pkg/RetryOk.class";
+        coord.submit(RewriteJob {
+            request_id: json!(1),
+            token: 1,
+            kind: ResponseRewriteKind::Locations,
+            msg: json!({"jsonrpc":"2.0","id":1,"result":[{"uri": raw_uri}]}),
+            priority: Priority::High,
+        });
+        let first = wait_for_responses(&out_buf, 1);
+        assert_eq!(first[0]["result"][0]["uri"], raw_uri);
+
+        // Retry after timeout must not be stuck on stale in_flight or pending entry
+        coord.submit(RewriteJob {
+            request_id: json!(2),
+            token: 2,
+            kind: ResponseRewriteKind::Locations,
+            msg: json!({"jsonrpc":"2.0","id":2,"result":[{"uri": raw_uri}]}),
+            priority: Priority::High,
+        });
+        let both = wait_for_responses(&out_buf, 2);
+        coord.shutdown();
+        output.shutdown();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let second = both.iter().find(|m| m["id"] == 2).unwrap();
+        let u = second["result"][0]["uri"].as_str().unwrap();
+        assert!(u.starts_with("file://") && u.ends_with(".kt"));
 
         cleanup_dir(&root);
     }

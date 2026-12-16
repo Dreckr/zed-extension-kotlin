@@ -211,6 +211,17 @@ fn cached_doc_mode() -> CachedDocMode {
     }
 }
 
+fn write_shared_stdin(stdin_writer: &SharedStdin, bytes: &[u8]) -> io::Result<()> {
+    let mut guard = stdin_writer.lock().unwrap();
+    match guard.as_mut() {
+        Some(w) => write_raw(&mut **w, bytes),
+        None => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "child stdin closed",
+        )),
+    }
+}
+
 fn spawn_child(bin: &str, child_args: &[String]) -> io::Result<process::Child> {
     let mut cmd = Command::new(bin);
     cmd.args(child_args)
@@ -295,26 +306,10 @@ fn main() {
                         mode,
                     );
                     let write_res = match action {
-                        ClientAction::Raw => {
-                            let mut guard = stdin_writer.lock().unwrap();
-                            match guard.as_mut() {
-                                Some(w) => write_raw(&mut **w, &raw),
-                                None => Err(io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "child stdin closed",
-                                )),
-                            }
-                        }
+                        ClientAction::Raw => write_shared_stdin(&stdin_writer, &raw),
                         ClientAction::Rewritten(msg) => {
                             let encoded = encode_lsp(&msg);
-                            let mut guard = stdin_writer.lock().unwrap();
-                            match guard.as_mut() {
-                                Some(w) => write_raw(&mut **w, encoded.as_bytes()),
-                                None => Err(io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "child stdin closed",
-                                )),
-                            }
+                            write_shared_stdin(&stdin_writer, encoded.as_bytes())
                         }
                         ClientAction::Drop => Ok(()),
                     };

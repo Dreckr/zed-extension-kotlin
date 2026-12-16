@@ -53,8 +53,9 @@ pub fn collect_decompile_uris(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut visit = |uri: &str| {
-        if !seen.contains(uri) && resolve_uri_sync(uri, uri_map) == SyncResolve::NeedsDecompile {
-            seen.insert(uri.to_string());
+        if seen.insert(uri.to_string())
+            && resolve_uri_sync(uri, uri_map) == SyncResolve::NeedsDecompile
+        {
             out.push(uri.to_string());
         }
     };

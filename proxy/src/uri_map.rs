@@ -581,6 +581,10 @@ mod tests {
         // Corrupted/mismatched sidecar must NOT return a stale cache hit
         let extracted = file_uri_to_path(&kt_file).unwrap();
         fs::write(sidecar_path(&extracted), "jar:///other.jar!/Other.class").unwrap();
+        assert_eq!(UriMap::new(cache.clone()).lookup_cached_decompiled(kt_uri), None);
+
+        // Missing sidecar must also return None cleanly
+        fs::remove_file(sidecar_path(&extracted)).unwrap();
         assert_eq!(UriMap::new(cache).lookup_cached_decompiled(kt_uri), None);
 
         cleanup_dir(&root);
