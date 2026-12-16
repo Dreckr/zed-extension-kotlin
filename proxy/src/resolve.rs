@@ -786,6 +786,48 @@ mod tests {
         ));
         assert_eq!(plain["result"]["label"], ": String");
 
+        // Edge cases: null result, JSON-RPC error, empty label array, null location, and duplicate URIs
+        for edge in [
+            json!({"jsonrpc": "2.0", "id": 12, "result": null}),
+            json!({"jsonrpc": "2.0", "id": 13, "error": {"code": -32603, "message": "boom"}}),
+            json!({"jsonrpc": "2.0", "id": 14, "result": {"label": []}}),
+            json!({"jsonrpc": "2.0", "id": 15, "result": {"label": [{"value": "x", "location": null}]}}),
+        ] {
+            let mut copy = edge.clone();
+            assert!(collect_decompile_uris(&copy, ResponseRewriteKind::InlayHintResolve, &map).is_empty());
+            assert!(!rewrite_response(&mut copy, ResponseRewriteKind::InlayHintResolve, &map));
+            assert_eq!(copy, edge);
+        }
+
+        let mut dup = json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "result": {
+                "label": [
+                    {"value": "Binary", "location": {"uri": cls_uri}},
+                    {"value": "Binary", "location": {"uri": cls_uri}}
+                ]
+            }
+        });
+        assert_eq!(
+            collect_decompile_uris(&dup, ResponseRewriteKind::InlayHintResolve, &map),
+            vec![cls_uri.clone()]
+        );
+        assert!(rewrite_response_with_extra(
+            &mut dup,
+            ResponseRewriteKind::InlayHintResolve,
+            &map,
+            &extra
+        ));
+        assert_eq!(
+            dup["result"]["label"][0]["location"]["uri"],
+            "file:///tmp/decompiled/Binary.kt"
+        );
+        assert_eq!(
+            dup["result"]["label"][1]["location"]["uri"],
+            "file:///tmp/decompiled/Binary.kt"
+        );
+
         cleanup_dir(&root);
     }
 }

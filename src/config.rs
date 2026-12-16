@@ -161,15 +161,20 @@ pub fn extract_jvm_args(settings: Option<&Value>) -> Option<String> {
 pub fn needs_shell_ij_java_options(
     binary_env: Option<&HashMap<String, String>>,
     settings: Option<&Value>,
+    case_insensitive: bool,
 ) -> bool {
     extract_jvm_args(settings).is_some()
-        && !binary_env.is_some_and(|env| env.contains_key(IJ_JAVA_OPTIONS_ENV))
+        && !binary_env.is_some_and(|env| {
+            env.keys()
+                .any(|k| env_key_matches(k, IJ_JAVA_OPTIONS_ENV, case_insensitive))
+        })
 }
 
 pub fn build_kotlin_lsp_env(
     binary_env: Option<&HashMap<String, String>>,
     settings: Option<&Value>,
     shell_ij_java_options: Option<&str>,
+    case_insensitive: bool,
 ) -> Vec<(String, String)> {
     let mut env_map: BTreeMap<String, String> = binary_env
         .into_iter()
@@ -178,8 +183,12 @@ pub fn build_kotlin_lsp_env(
         .collect();
 
     if let Some(jvm_args) = extract_jvm_args(settings) {
-        let merged = match env_map.get(IJ_JAVA_OPTIONS_ENV) {
-            Some(existing) => join_jvm_options(existing, &jvm_args),
+        let existing_key = env_map
+            .keys()
+            .find(|k| env_key_matches(k, IJ_JAVA_OPTIONS_ENV, case_insensitive))
+            .cloned();
+        let merged = match existing_key.and_then(|k| env_map.remove(&k)) {
+            Some(existing) => join_jvm_options(&existing, &jvm_args),
             None => match shell_ij_java_options {
                 Some(shell_opts) => join_jvm_options(shell_opts, &jvm_args),
                 None => jvm_args,
@@ -189,6 +198,14 @@ pub fn build_kotlin_lsp_env(
     }
 
     env_map.into_iter().collect()
+}
+
+fn env_key_matches(key: &str, target: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        key.eq_ignore_ascii_case(target)
+    } else {
+        key == target
+    }
 }
 
 pub fn build_plain_env(binary_env: Option<&HashMap<String, String>>) -> Vec<(String, String)> {
@@ -363,9 +380,9 @@ mod tests {
         );
 
         // No jvm_args -> does not need shell env, does not inject IJ_JAVA_OPTIONS
-        assert!(!needs_shell_ij_java_options(Some(&base), None));
+        assert!(!needs_shell_ij_java_options(Some(&base), None, false));
         assert_eq!(
-            build_kotlin_lsp_env(Some(&base), None, Some("-Dshell=1")),
+            build_kotlin_lsp_env(Some(&base), None, Some("-Dshell=1"), false),
             vec![
                 ("A_VAR".to_string(), "1".to_string()),
                 ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
@@ -376,10 +393,11 @@ mod tests {
         let array_settings = json!({ "jvm_args": ["-Xmx4g", " ", "-Dfoo=bar"] });
         assert!(needs_shell_ij_java_options(
             Some(&base),
-            Some(&array_settings)
+            Some(&array_settings),
+            false
         ));
         assert_eq!(
-            build_kotlin_lsp_env(Some(&base), Some(&array_settings), Some("-Dshell=1")),
+            build_kotlin_lsp_env(Some(&base), Some(&array_settings), Some("-Dshell=1"), false),
             vec![
                 ("A_VAR".to_string(), "1".to_string()),
                 (
@@ -393,7 +411,7 @@ mod tests {
         // String jvm_args without shell IJ_JAVA_OPTIONS
         let str_settings = json!({ "jvm_args": "  -Xmx2g  " });
         assert_eq!(
-            build_kotlin_lsp_env(None, Some(&str_settings), None),
+            build_kotlin_lsp_env(None, Some(&str_settings), None, false),
             vec![("IJ_JAVA_OPTIONS".to_string(), "-Xmx2g".to_string())]
         );
 
@@ -402,10 +420,16 @@ mod tests {
         with_ij.insert("IJ_JAVA_OPTIONS".to_string(), "-Dexisting=1".to_string());
         assert!(!needs_shell_ij_java_options(
             Some(&with_ij),
-            Some(&array_settings)
+            Some(&array_settings),
+            false
         ));
         assert_eq!(
-            build_kotlin_lsp_env(Some(&with_ij), Some(&array_settings), Some("-Dshell=1")),
+            build_kotlin_lsp_env(
+                Some(&with_ij),
+                Some(&array_settings),
+                Some("-Dshell=1"),
+                false
+            ),
             vec![
                 ("A_VAR".to_string(), "1".to_string()),
                 (
@@ -415,5 +439,53 @@ mod tests {
                 ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn build_kotlin_lsp_env_handles_windows_case_insensitivity_and_invalid_jvm_args() {
+        let mut win_env = HashMap::new();
+        win_env.insert("ij_java_options".to_string(), "-Dwin=1".to_string());
+        let settings = json!({ "jvm_args": ["-Xmx4g", 42, true, ""] });
+
+        // Case-insensitive (Windows): matches existing mixed-case key and normalizes to single entry
+        assert!(!needs_shell_ij_java_options(
+            Some(&win_env),
+            Some(&settings),
+            true
+        ));
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&win_env), Some(&settings), Some("-Dshell=1"), true),
+            vec![("IJ_JAVA_OPTIONS".to_string(), "-Dwin=1 -Xmx4g".to_string())]
+        );
+
+        // Blank binary.env IJ_JAVA_OPTIONS does not inherit shell and produces no leading space
+        let mut blank_ij = HashMap::new();
+        blank_ij.insert("IJ_JAVA_OPTIONS".to_string(), "   ".to_string());
+        assert!(!needs_shell_ij_java_options(
+            Some(&blank_ij),
+            Some(&settings),
+            false
+        ));
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&blank_ij), Some(&settings), Some("-Dshell=1"), false),
+            vec![("IJ_JAVA_OPTIONS".to_string(), "-Xmx4g".to_string())]
+        );
+
+        // Blank shell IJ_JAVA_OPTIONS produces no leading space
+        assert_eq!(
+            build_kotlin_lsp_env(None, Some(&settings), Some("   "), false),
+            vec![("IJ_JAVA_OPTIONS".to_string(), "-Xmx4g".to_string())]
+        );
+
+        // Invalid jvm_args type (number/bool) is ignored
+        assert_eq!(extract_jvm_args(Some(&json!({ "jvm_args": 123 }))), None);
+        assert_eq!(extract_jvm_args(Some(&json!({ "jvm_args": "   " }))), None);
+
+        // User scalar can override a default nested object
+        let scalar_override = build_workspace_configuration(
+            KotlinLSP::LANGUAGE_SERVER_ID,
+            Some(json!({ "jetbrains.kotlin.hints": false })),
+        );
+        assert_eq!(scalar_override["jetbrains"]["kotlin"]["hints"], json!(false));
     }
 }

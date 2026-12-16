@@ -53,7 +53,7 @@ To use Kotlin LSP instead of the Kotlin Language Server, you must explicitly ena
 }
 ```
 
-The extension will pick up `kotlin-lsp` on your `PATH` (for example via Homebrew) or download and update `kotlin-lsp` automatically. When launched through the extension, `kotlin-lsp` is wrapped by `kotlin-lsp-proxy` to enable Go-to-Definition and Hover into library JARs, JDK sources, and decompiled `.class` / `.kotlin_builtins` files.
+The extension will pick up `kotlin-lsp` on your `PATH` (for example via Homebrew) or download and update `kotlin-lsp` automatically. When launched through the extension, `kotlin-lsp` is wrapped by `kotlin-lsp-proxy` to enable Go-to-Definition, Hover, and inlay hint navigation into library JARs, JDK sources, and decompiled `.class` / `.kotlin_builtins` files.
 
 ##### Inlay Hints
 
@@ -77,7 +77,7 @@ When Zed's inlay hints are enabled (`"inlay_hints": { "enabled": true }`), the e
 
 ##### JVM Options, Arguments & Environment Variables
 
-You can pass JVM flags via `settings.jvm_args` (appended to `IJ_JAVA_OPTIONS` without overwriting existing options), extra server flags via `binary.arguments` (`--stdio` is prepended automatically unless you specify `--stdio`, `--socket`, or `--unix-socket`), and environment variables via `binary.env` (such as `JAVA_HOME`, `IJ_JAVA_OPTIONS`, or `KOTLIN_LSP_PROXY_CACHED_DOC_MODE`):
+You can pass JVM flags via `settings.jvm_args` (either an array of strings or a space-separated string, appended to `IJ_JAVA_OPTIONS` without overwriting existing options), extra server flags via `binary.arguments` (`--stdio` is prepended automatically unless you specify `--stdio`, `--socket`, or `--unix-socket`), and environment variables via `binary.env` (such as `JAVA_HOME`, `IJ_JAVA_OPTIONS`, or `KOTLIN_LSP_PROXY_CACHED_DOC_MODE`):
 
 ```json
 {
@@ -102,7 +102,7 @@ You can pass JVM flags via `settings.jvm_args` (appended to `IJ_JAVA_OPTIONS` wi
 
 ##### Manual Binary Override
 
-To use a manually extracted release without putting `kotlin-lsp` on your `PATH`, point `binary.path` to `bin/intellij-server` inside the extracted archive:
+To use a manually extracted release without putting `kotlin-lsp` on your `PATH`, point `binary.path` to `bin/intellij-server` (or `bin/intellij-server.exe` on Windows) inside the extracted archive:
 
 ```json
 {

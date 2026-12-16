@@ -61,14 +61,22 @@ impl zed::Extension for KotlinExtension {
                 let server_args =
                     config::build_kotlin_lsp_args(binary_settings.and_then(|b| b.arguments.as_deref()));
 
+                let case_insensitive_env = zed::current_platform().0 == zed::Os::Windows;
                 let shell_ij_java_options = if config::needs_shell_ij_java_options(
                     binary_env,
                     configuration.as_ref(),
+                    case_insensitive_env,
                 ) {
                     worktree
                         .shell_env()
                         .into_iter()
-                        .find(|(k, _)| k == "IJ_JAVA_OPTIONS")
+                        .find(|(k, _)| {
+                            if case_insensitive_env {
+                                k.eq_ignore_ascii_case("IJ_JAVA_OPTIONS")
+                            } else {
+                                k == "IJ_JAVA_OPTIONS"
+                            }
+                        })
                         .map(|(_, v)| v)
                 } else {
                     None
@@ -77,6 +85,7 @@ impl zed::Extension for KotlinExtension {
                     binary_env,
                     configuration.as_ref(),
                     shell_ij_java_options.as_deref(),
+                    case_insensitive_env,
                 );
 
                 let proxy = self.proxy.get_or_insert_with(Proxy::new);

@@ -50,8 +50,29 @@ pub(crate) fn split_signature_and_qualifier(detail: &str) -> (&str, &str) {
 
 fn find_balanced_close(s: &str, start: usize, open: char, close: char) -> Option<usize> {
     let mut depth = 0usize;
+    let mut in_double_quote = false;
+    let mut in_single_quote = false;
+    let mut escaped = false;
+
     for (offset, ch) in s[start..].char_indices() {
-        if ch == open {
+        if in_double_quote || in_single_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if in_double_quote && ch == '"' {
+                in_double_quote = false;
+            } else if in_single_quote && ch == '\'' {
+                in_single_quote = false;
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            in_double_quote = true;
+        } else if ch == '\'' {
+            in_single_quote = true;
+        } else if ch == open {
             depth += 1;
         } else if ch == close {
             depth = depth.saturating_sub(1);
@@ -78,9 +99,10 @@ pub(crate) fn format_completion_input(input: &CompletionInput<'_>) -> Option<Cod
         });
     }
 
-    let has_label_details = input.label_detail.is_some() || input.label_description.is_some();
-    if has_label_details {
-        format_with_label_details(label, kind, input.label_detail, input.label_description)
+    let label_detail = input.label_detail.filter(|s| !s.trim().is_empty());
+    let label_description = input.label_description.filter(|s| !s.trim().is_empty());
+    if label_detail.is_some() || label_description.is_some() {
+        format_with_label_details(label, kind, label_detail, label_description)
     } else {
         let detail = input.detail.map(str::trim).filter(|s| !s.is_empty())?;
         format_with_legacy_detail(label, kind, detail)
@@ -113,27 +135,50 @@ fn format_with_label_details(
                 };
                 spans.push(CodeLabelSpan::code_range(prefix_len..code.len()));
                 code
+            } else if let Some(open_idx) = sig_part.find('{').filter(|_| sig_part.ends_with('}')) {
+                // Parse trailing-lambda parameter list inside valid `fun label(params): Ret`
+                // syntax so Tree-sitter highlights parameter names and types cleanly.
+                let open_prefix = &sig_part[..=open_idx];
+                let inner_raw = &sig_part[open_idx + 1..sig_part.len() - 1];
+                let inner_trimmed = inner_raw.trim();
+                let leading_ws = &inner_raw[..inner_raw.len() - inner_raw.trim_start().len()];
+                let trailing_ws = &inner_raw[inner_raw.trim_end().len()..];
+
+                let name_end = prefix_len + label.len();
+                let inner_start = name_end + "(".len();
+                let inner_end = inner_start + inner_trimmed.len();
+                let ret_start = inner_end + ")".len();
+                let code = match ret_or_type {
+                    Some(ret) => format!("fun {label}({inner_trimmed}): {ret}"),
+                    None => format!("fun {label}({inner_trimmed})"),
+                };
+
+                spans.push(CodeLabelSpan::code_range(prefix_len..name_end));
+                spans.push(CodeLabelSpan::literal(
+                    format!("{open_prefix}{leading_ws}"),
+                    None,
+                ));
+                if !inner_trimmed.is_empty() {
+                    spans.push(CodeLabelSpan::code_range(inner_start..inner_end));
+                }
+                spans.push(CodeLabelSpan::literal(format!("{trailing_ws}}}"), None));
+                if ret_or_type.is_some() {
+                    spans.push(CodeLabelSpan::code_range(ret_start..code.len()));
+                }
+                code
             } else {
                 let name_end = prefix_len + label.len();
                 match ret_or_type {
                     Some(ret) => {
                         let ret_start = name_end + "()".len();
-                        let code = format!("fun {label}(): {ret}{sig_part}");
-                        let ret_end = ret_start + ": ".len() + ret.len();
+                        let code = format!("fun {label}(): {ret}");
                         spans.push(CodeLabelSpan::code_range(prefix_len..name_end));
-                        if !sig_part.is_empty() {
-                            spans.push(CodeLabelSpan::code_range(ret_end..code.len()));
-                        }
-                        spans.push(CodeLabelSpan::code_range(ret_start..ret_end));
+                        spans.push(CodeLabelSpan::code_range(ret_start..code.len()));
                         code
                     }
                     None => {
-                        let sig_start = name_end + "()".len();
-                        let code = format!("fun {label}(){sig_part}");
+                        let code = format!("fun {label}()");
                         spans.push(CodeLabelSpan::code_range(prefix_len..name_end));
-                        if !sig_part.is_empty() {
-                            spans.push(CodeLabelSpan::code_range(sig_start..code.len()));
-                        }
                         code
                     }
                 }
@@ -188,7 +233,7 @@ fn format_with_label_details(
         | CompletionKind::Variable
         | CompletionKind::Constant
         | CompletionKind::EnumMember => {
-            let extra = label_detail.filter(|s| !s.is_empty());
+            let extra = label_detail.filter(|s| !s.trim().is_empty());
             if ret_or_type.is_none() && extra.is_none() {
                 return None;
             }
@@ -212,7 +257,7 @@ fn format_with_label_details(
         | CompletionKind::Struct
         | CompletionKind::Enum
         | CompletionKind::TypeParameter => {
-            let extra = label_detail.filter(|s| !s.is_empty());
+            let extra = label_detail.filter(|s| !s.trim().is_empty());
             if extra.is_none() && ret_or_type.is_none() {
                 return None;
             }
@@ -235,6 +280,36 @@ fn format_with_label_details(
     }
 }
 
+fn starts_with_identifier_boundary(s: &str, ident: &str) -> bool {
+    s.strip_prefix(ident)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_'))
+}
+
+fn looks_like_declaration(detail: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "val ",
+        "var ",
+        "fun ",
+        "const ",
+        "override ",
+        "lateinit ",
+        "private ",
+        "protected ",
+        "internal ",
+        "public ",
+        "open ",
+        "abstract ",
+        "final ",
+        "suspend ",
+        "inline ",
+        "operator ",
+        "infix ",
+        "tailrec ",
+        "external ",
+    ];
+    PREFIXES.iter().any(|p| detail.starts_with(p))
+}
+
 fn format_with_legacy_detail(
     label: &str,
     kind: CompletionKind,
@@ -253,7 +328,7 @@ fn format_with_legacy_detail(
                     filter_range: (0..label.len()).into(),
                 })
             } else if let Some(after_fun) = detail.strip_prefix("fun ") {
-                if after_fun.starts_with(label) {
+                if starts_with_identifier_boundary(after_fun, label) {
                     let code = detail.to_string();
                     Some(CodeLabel {
                         spans: vec![CodeLabelSpan::code_range("fun ".len()..code.len())],
@@ -294,7 +369,7 @@ fn format_with_legacy_detail(
                 .strip_prefix("val ")
                 .or_else(|| detail.strip_prefix("var "))
             {
-                if rest.starts_with(label) {
+                if starts_with_identifier_boundary(rest, label) {
                     let prefix_len = detail.len() - rest.len();
                     let code = detail.to_string();
                     Some(CodeLabel {
@@ -313,7 +388,7 @@ fn format_with_legacy_detail(
                         filter_range: (0..label.len()).into(),
                     })
                 }
-            } else if detail.starts_with("fun ") {
+            } else if looks_like_declaration(detail) {
                 let code = format!("val {label}");
                 Some(CodeLabel {
                     spans: vec![
@@ -324,7 +399,11 @@ fn format_with_legacy_detail(
                     filter_range: (0..label.len()).into(),
                 })
             } else {
-                let code = format!("val {label}: {detail}");
+                let ty = detail.strip_prefix(':').map(str::trim).unwrap_or(detail);
+                if ty.is_empty() {
+                    return None;
+                }
+                let code = format!("val {label}: {ty}");
                 Some(CodeLabel {
                     spans: vec![CodeLabelSpan::code_range("val ".len()..code.len())],
                     code,
@@ -368,13 +447,15 @@ pub fn format_symbol_label(symbol: &Symbol) -> Option<CodeLabel> {
     }
 
     match symbol.kind {
-        SymbolKind::Class => Some(prefixed_symbol("class ", name)),
+        SymbolKind::Class | SymbolKind::Struct | SymbolKind::TypeParameter => {
+            Some(prefixed_symbol("class ", name))
+        }
         SymbolKind::Interface => Some(prefixed_symbol("interface ", name)),
         SymbolKind::Enum => Some(prefixed_symbol("enum class ", name)),
         SymbolKind::Object | SymbolKind::Module | SymbolKind::Package | SymbolKind::Namespace => {
             Some(prefixed_symbol("object ", name))
         }
-        SymbolKind::Function | SymbolKind::Method => {
+        SymbolKind::Function | SymbolKind::Method | SymbolKind::Operator => {
             let prefix = "fun ";
             let display_end = prefix.len() + name.len();
             let code = if name.contains('(') {
@@ -389,26 +470,37 @@ pub fn format_symbol_label(symbol: &Symbol) -> Option<CodeLabel> {
             })
         }
         SymbolKind::Constructor => {
-            if name == "<init>" {
-                let keyword = "constructor";
-                Some(CodeLabel {
-                    code: format!("{keyword}()"),
-                    spans: vec![CodeLabelSpan::code_range(0..keyword.len())],
-                    filter_range: (0..keyword.len()).into(),
-                })
-            } else {
-                Some(prefixed_symbol("constructor ", name))
+            if let Some(params) = name.strip_prefix("<init>") {
+                if params.is_empty() || params.starts_with('(') {
+                    let wrapper_prefix = "class _ { ";
+                    let keyword = "constructor";
+                    let code = if params.is_empty() {
+                        format!("{wrapper_prefix}{keyword}() }}")
+                    } else {
+                        format!("{wrapper_prefix}{keyword}{params} }}")
+                    };
+                    let start = wrapper_prefix.len();
+                    let end = start + keyword.len() + params.len();
+                    return Some(CodeLabel {
+                        code,
+                        spans: vec![CodeLabelSpan::code_range(start..end)],
+                        filter_range: (0..(end - start)).into(),
+                    });
+                }
             }
+            Some(prefixed_symbol("constructor ", name))
         }
         SymbolKind::Property | SymbolKind::Field | SymbolKind::Variable => {
             Some(prefixed_symbol("val ", name))
         }
         SymbolKind::Constant => Some(prefixed_symbol("const val ", name)),
         SymbolKind::EnumMember => {
-            let prefix = "val ";
-            let code = format!("{prefix}{name}");
+            let prefix = "enum class _ { ";
+            let code = format!("{prefix}{name} }}");
+            let start = prefix.len();
+            let end = start + name.len();
             Some(CodeLabel {
-                spans: vec![CodeLabelSpan::code_range(prefix.len()..code.len())],
+                spans: vec![CodeLabelSpan::code_range(start..end)],
                 code,
                 filter_range: (0..name.len()).into(),
             })
@@ -471,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn split_signature_and_qualifier_handles_parens_lambdas_and_qualifiers() {
+    fn split_signature_and_qualifier_handles_parens_lambdas_literals_and_qualifiers() {
         assert_eq!(
             split_signature_and_qualifier("(times: Int)"),
             ("(times: Int)", "")
@@ -491,6 +583,18 @@ mod tests {
         assert_eq!(
             split_signature_and_qualifier("(block: (Int) -> Unit)"),
             ("(block: (Int) -> Unit)", "")
+        );
+        assert_eq!(
+            split_signature_and_qualifier("(map: Map<String, List<(Int) -> Unit>>)"),
+            ("(map: Map<String, List<(Int) -> Unit>>)", "")
+        );
+        assert_eq!(
+            split_signature_and_qualifier(r#"(sep: String = ")") for Formatter in demo"#),
+            (r#"(sep: String = ")")"#, " for Formatter in demo")
+        );
+        assert_eq!(
+            split_signature_and_qualifier(r#"(c: Char = ')', s: String = "\")") in demo"#),
+            (r#"(c: Char = ')', s: String = "\")")"#, " in demo")
         );
         assert_eq!(split_signature_and_qualifier(" (demo)"), ("", " (demo)"));
         assert_eq!(
@@ -537,6 +641,7 @@ mod tests {
         let (rendered, filtered) = render_and_validate(&lambda);
         assert_eq!(rendered, "withBlock { block: (Int) -> Unit }: Unit");
         assert_eq!(filtered, "withBlock");
+        assert_eq!(lambda.code, "fun withBlock(block: (Int) -> Unit): Unit");
 
         let ext = format_completion_input(&CompletionInput {
             label: "extGreet",
@@ -559,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_ils_property_class_constructor_and_keyword() {
+    fn formats_ils_property_extension_property_class_constructor_and_keyword() {
         let prop = format_completion_input(&CompletionInput {
             label: "name",
             kind: Some(CompletionKind::Property),
@@ -572,6 +677,31 @@ mod tests {
         assert_eq!(rendered, "name: String");
         assert_eq!(filtered, "name");
         assert_eq!(prop.code, "val name: String");
+
+        let ext_prop = format_completion_input(&CompletionInput {
+            label: "displayName",
+            kind: Some(CompletionKind::Property),
+            detail: None,
+            label_detail: Some(" for Greeter in demo"),
+            label_description: Some("String"),
+        })
+        .expect("extension property label");
+        let (rendered, filtered) = render_and_validate(&ext_prop);
+        assert_eq!(rendered, "displayName: String for Greeter in demo");
+        assert_eq!(filtered, "displayName");
+
+        // Blank label_details must fall back to completion.detail instead of shadowing it
+        let blank_details = format_completion_input(&CompletionInput {
+            label: "count",
+            kind: Some(CompletionKind::Property),
+            detail: Some("Int"),
+            label_detail: Some("   "),
+            label_description: Some(""),
+        })
+        .expect("blank label_details falls back to detail");
+        let (rendered, filtered) = render_and_validate(&blank_details);
+        assert_eq!(rendered, "count: Int");
+        assert_eq!(filtered, "count");
 
         let cls = format_completion_input(&CompletionInput {
             label: "Greeter",
@@ -625,6 +755,19 @@ mod tests {
             &kw.spans[0],
             CodeLabelSpan::Literal(lit) if lit.highlight_name.as_deref() == Some("keyword")
         ));
+
+        // Non-ASCII completion label
+        let unicode = format_completion_input(&CompletionInput {
+            label: "überWert",
+            kind: Some(CompletionKind::Property),
+            detail: None,
+            label_detail: None,
+            label_description: Some("String"),
+        })
+        .expect("unicode property");
+        let (rendered, filtered) = render_and_validate(&unicode);
+        assert_eq!(rendered, "überWert: String");
+        assert_eq!(filtered, "überWert");
     }
 
     #[test]
@@ -650,9 +793,33 @@ mod tests {
         })
         .expect("kls full fun detail");
         let (rendered, filtered) = render_and_validate(&fn_full);
-        assert!(!rendered.starts_with("fun "));
         assert_eq!(rendered, "foo(x: Int): String");
         assert_eq!(filtered, "foo");
+
+        // Identifier boundary guard: `foo` must not slice into `fun fooBar(): Int`
+        let fn_prefix_collision = format_completion_label(&Completion {
+            label: "foo".to_string(),
+            label_details: None,
+            detail: Some("fun fooBar(): Int".to_string()),
+            kind: Some(CompletionKind::Function),
+            insert_text_format: None,
+        })
+        .expect("kls fun prefix collision");
+        let (rendered, filtered) = render_and_validate(&fn_prefix_collision);
+        assert_eq!(rendered, "foo  fun fooBar(): Int");
+        assert_eq!(filtered, "foo");
+
+        let suspend_fn = format_completion_label(&Completion {
+            label: "fetch".to_string(),
+            label_details: None,
+            detail: Some("suspend fun fetch(): String".to_string()),
+            kind: Some(CompletionKind::Function),
+            insert_text_format: None,
+        })
+        .expect("kls suspend fun");
+        let (rendered, filtered) = render_and_validate(&suspend_fn);
+        assert_eq!(rendered, "fetch  suspend fun fetch(): String");
+        assert_eq!(filtered, "fetch");
 
         let prop_type = format_completion_label(&Completion {
             label: "bar".to_string(),
@@ -666,16 +833,55 @@ mod tests {
         assert_eq!(rendered, "bar: Int");
         assert_eq!(filtered, "bar");
 
-        let prop_full = format_completion_label(&Completion {
+        // Leading colon in type does not duplicate ':'
+        let prop_colon = format_completion_label(&Completion {
             label: "bar".to_string(),
             label_details: None,
-            detail: Some("val bar: Int".to_string()),
+            detail: Some(": Int".to_string()),
             kind: Some(CompletionKind::Property),
             insert_text_format: None,
         })
-        .expect("kls full val detail");
-        let (rendered, filtered) = render_and_validate(&prop_full);
-        assert!(!rendered.contains("val bar: val"));
+        .expect("kls property leading colon");
+        let (rendered, filtered) = render_and_validate(&prop_colon);
+        assert_eq!(rendered, "bar: Int");
+        assert_eq!(filtered, "bar");
+
+        let prop_var = format_completion_label(&Completion {
+            label: "bar".to_string(),
+            label_details: None,
+            detail: Some("var bar: Int".to_string()),
+            kind: Some(CompletionKind::Variable),
+            insert_text_format: None,
+        })
+        .expect("kls full var detail");
+        let (rendered, filtered) = render_and_validate(&prop_var);
+        assert_eq!(rendered, "bar: Int");
+        assert_eq!(filtered, "bar");
+
+        // Modifier-prefixed property does not produce `MAX: const val MAX: Int`
+        let prop_const = format_completion_label(&Completion {
+            label: "MAX".to_string(),
+            label_details: None,
+            detail: Some("const val MAX: Int".to_string()),
+            kind: Some(CompletionKind::Constant),
+            insert_text_format: None,
+        })
+        .expect("kls const val detail");
+        let (rendered, filtered) = render_and_validate(&prop_const);
+        assert_eq!(rendered, "MAX  const val MAX: Int");
+        assert_eq!(filtered, "MAX");
+
+        // Identifier boundary guard on `val barBaz: Int`
+        let prop_prefix_collision = format_completion_label(&Completion {
+            label: "bar".to_string(),
+            label_details: None,
+            detail: Some("val barBaz: Int".to_string()),
+            kind: Some(CompletionKind::Property),
+            insert_text_format: None,
+        })
+        .expect("kls val prefix collision");
+        let (rendered, filtered) = render_and_validate(&prop_prefix_collision);
+        assert_eq!(rendered, "bar  val barBaz: Int");
         assert_eq!(filtered, "bar");
 
         let cls = format_completion_label(&Completion {
@@ -713,12 +919,21 @@ mod tests {
     fn formats_symbols_and_guards_parens_init_and_unicode() {
         let cases = [
             (SymbolKind::Class, "Greeter", "class Greeter", "Greeter"),
+            (SymbolKind::Struct, "Point", "class Point", "Point"),
+            (SymbolKind::TypeParameter, "T", "class T", "T"),
             (SymbolKind::Interface, "Named", "interface Named", "Named"),
             (SymbolKind::Enum, "Color", "enum class Color", "Color"),
             (SymbolKind::Object, "Registry", "object Registry", "Registry"),
             (SymbolKind::Function, "greet", "fun greet", "greet"),
+            (SymbolKind::Operator, "plus", "fun plus", "plus"),
             (SymbolKind::Method, "greet(Int)", "fun greet(Int)", "greet(Int)"),
             (SymbolKind::Constructor, "<init>", "constructor", "constructor"),
+            (
+                SymbolKind::Constructor,
+                "<init>(String)",
+                "constructor(String)",
+                "constructor(String)",
+            ),
             (SymbolKind::Constructor, "Greeter", "constructor Greeter", "Greeter"),
             (SymbolKind::Property, "name", "val name", "name"),
             (SymbolKind::Constant, "MAX", "const val MAX", "MAX"),
@@ -736,6 +951,21 @@ mod tests {
             assert_eq!(rendered, expected_render, "for {kind:?} {name:?}");
             assert_eq!(filtered, expected_filter, "for {kind:?} {name:?}");
         }
+
+        // Verify tree-sitter context wrappers for `<init>` and `EnumMember`
+        let init_label = format_symbol_label(&Symbol {
+            kind: SymbolKind::Constructor,
+            name: "<init>".to_string(),
+        })
+        .unwrap();
+        assert_eq!(init_label.code, "class _ { constructor() }");
+
+        let enum_label = format_symbol_label(&Symbol {
+            kind: SymbolKind::EnumMember,
+            name: "RED".to_string(),
+        })
+        .unwrap();
+        assert_eq!(enum_label.code, "enum class _ { RED }");
 
         assert!(format_symbol_label(&Symbol {
             kind: SymbolKind::Class,
