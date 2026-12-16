@@ -5,6 +5,7 @@ use zed::LanguageServerId;
 use zed_extension_api::{self as zed, settings::LspSettings, Result};
 
 mod config;
+mod dap;
 mod labels;
 mod language_servers;
 
