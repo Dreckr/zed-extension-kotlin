@@ -231,7 +231,10 @@ impl UriMap {
 }
 
 fn remove_cache_entry_best_effort(path: &Path) -> usize {
-    if path.is_dir() {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if sym_meta.is_dir() {
         let mut removed = 0usize;
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
@@ -242,8 +245,8 @@ fn remove_cache_entry_best_effort(path: &Path) -> usize {
         return removed;
     }
 
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
+    if !sym_meta.file_type().is_symlink() {
+        let mut perms = sym_meta.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
@@ -690,6 +693,48 @@ mod tests {
             Some(decompiled_raw)
         );
 
+        // Nested subdirectory cleanup counts non-sidecar files and removes the directory
+        let nested = cache.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("Extra.kt"), "class Extra").unwrap();
+        fs::write(nested.join("Extra.kt.uri"), "jar:///x.jar!/Extra.kt").unwrap();
+        assert_eq!(map.clear_cache().unwrap(), 1);
+        assert!(!nested.exists());
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn clear_cache_serializes_safely_with_concurrent_register_and_lookup() {
+        let root = env::temp_dir().join(format!("kotlin-lsp-conc-{}", std::process::id()));
+        cleanup_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        let mut threads = Vec::new();
+        for t in 0..4 {
+            let m = map.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let uri = format!("jrt:///jdk!/java.base/p/C{t}_{i}.class");
+                    if let Some(cached) = m.register_decompiled(&uri, "class C {}", Some("java")) {
+                        let _ = m.lookup_cached_decompiled(&uri);
+                        assert_eq!(m.lookup_original_uri(&cached).as_deref(), Some(uri.as_str()));
+                    }
+                }
+            }));
+        }
+        let m_clear = map.clone();
+        threads.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                let _ = m_clear.clear_cache().unwrap();
+            }
+        }));
+
+        for th in threads {
+            th.join().unwrap();
+        }
+        let _ = map.clear_cache().unwrap();
         cleanup_dir(&root);
     }
 }

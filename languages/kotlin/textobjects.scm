@@ -16,6 +16,8 @@
   (statements)? @function.inside
   "}") @function.around
 
+(secondary_constructor) @function.around
+
 (anonymous_initializer
   "{"
   (statements)? @function.inside
@@ -26,6 +28,11 @@
     "{"
     (statements)? @function.inside
     "}")) @function.around
+
+(anonymous_function
+  (function_body
+    "="
+    (_) @function.inside)) @function.around
 
 (lambda_literal
   "{"
@@ -52,11 +59,15 @@
     (_)* @class.inside
     "}")) @class.around
 
+(object_declaration) @class.around
+
 (companion_object
   (class_body
     "{"
     (_)* @class.inside
     "}")) @class.around
+
+(companion_object) @class.around
 
 (line_comment)+ @comment.around
 (multiline_comment) @comment.around

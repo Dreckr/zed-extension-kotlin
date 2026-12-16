@@ -302,13 +302,15 @@ fn cached_doc_mode() -> CachedDocMode {
     }
 }
 
+fn parse_code_actions_flag(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
 fn code_actions_enabled() -> bool {
-    env::var("KOTLIN_LSP_PROXY_CODE_ACTIONS")
-        .ok()
-        .is_some_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
+    parse_code_actions_flag(env::var("KOTLIN_LSP_PROXY_CODE_ACTIONS").ok().as_deref())
 }
 
 fn write_shared_stdin(stdin_writer: &SharedStdin, bytes: &[u8]) -> io::Result<()> {
@@ -1007,6 +1009,26 @@ mod tests {
         }));
         handle_client_message(ca_req.as_bytes(), &disabled, |_| false, CachedDocMode::RewriteToArchive);
         assert!(disabled.tracked.lock().unwrap().is_empty());
+        let disabled_resolve = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "codeAction/resolve",
+            "params": {"title": "Kotlin LSP: Reimport Project", "command": {"command": "kotlin-lsp-proxy.reimportProject"}}
+        }));
+        assert_eq!(
+            handle_client_message(disabled_resolve.as_bytes(), &disabled, |_| false, CachedDocMode::RewriteToArchive),
+            ClientAction::Raw
+        );
+        let disabled_exec = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "workspace/executeCommand",
+            "params": {"command": "kotlin-lsp-proxy.reimportProject", "arguments": []}
+        }));
+        assert_eq!(
+            handle_client_message(disabled_exec.as_bytes(), &disabled, |_| false, CachedDocMode::RewriteToArchive),
+            ClientAction::Raw
+        );
 
         // Opt-in enabled (code_actions_enabled = true)
         let enabled = ProxyState::with_code_actions(Arc::new(PendingResponses::new()), map, true);
@@ -1129,5 +1151,29 @@ mod tests {
             ServerAction::Raw
         ));
         assert!(!state.needs_server_response_parse(raw.as_bytes()));
+
+        // Positive cases: proxy ID, bridged notifications, initialize_id, and tracked requests must parse
+        let proxy_resp = encode_lsp(&json!({"jsonrpc":"2.0","id":"kotlin-lsp-proxy-1","result":null}));
+        assert!(state.needs_server_response_parse(proxy_resp.as_bytes()));
+        let import_notif = encode_lsp(&json!({"jsonrpc":"2.0","method":"intellij/importLog","params":{"message":"hi"}}));
+        assert!(state.needs_server_response_parse(import_notif.as_bytes()));
+        let build_notif = encode_lsp(&json!({"jsonrpc":"2.0","method":"intellij/buildOutput","params":{"line":"ok"}}));
+        assert!(state.needs_server_response_parse(build_notif.as_bytes()));
+
+        *state.initialize_id.lock().unwrap() = Some(json!(1));
+        assert!(state.needs_server_response_parse(raw.as_bytes()));
+        *state.initialize_id.lock().unwrap() = None;
+
+        state.tracked.lock().unwrap().insert(json!(999), ResponseRewriteKind::Locations);
+        assert!(state.needs_server_response_parse(raw.as_bytes()));
+
+        // Env flag parsing
+        assert!(!parse_code_actions_flag(None));
+        assert!(!parse_code_actions_flag(Some("")));
+        assert!(!parse_code_actions_flag(Some("0")));
+        assert!(!parse_code_actions_flag(Some("false")));
+        assert!(parse_code_actions_flag(Some("1")));
+        assert!(parse_code_actions_flag(Some("true")));
+        assert!(parse_code_actions_flag(Some(" TRUE ")));
     }
 }

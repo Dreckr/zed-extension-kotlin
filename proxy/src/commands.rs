@@ -5,17 +5,14 @@
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::Duration,
 };
 
 use crate::{
     decompile::SharedStdin,
-    lsp::encode_lsp,
+    lsp::{encode_lsp, write_raw},
     output::Output,
     pending::PendingResponses,
     resolve::uri_to_path,
@@ -236,9 +233,16 @@ pub fn translate_server_notification(msg: &Value) -> Option<NotificationTranslat
         "intellij/buildOutput" => {
             let text = params
                 .get("line")
-                .or_else(|| params.get("message"))
                 .and_then(Value::as_str)
                 .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("");
             if text.is_empty() {
                 return Some(NotificationTranslation::Suppress);
@@ -279,11 +283,17 @@ pub fn format_server_status(result: &Value) -> String {
     if let Some(uptime_ms) = result.get("uptimeMs").and_then(Value::as_u64) {
         parts.push(format!("uptime {}s", uptime_ms / 1000));
     }
-    if let (Some(used), Some(max)) = (
+    match (
         result.get("heapUsedBytes").and_then(Value::as_u64),
         result.get("heapMaxBytes").and_then(Value::as_u64),
     ) {
-        parts.push(format!("heap {}/{} MiB", bytes_to_mib(used), bytes_to_mib(max)));
+        (Some(used), Some(max)) => {
+            parts.push(format!("heap {}/{} MiB", bytes_to_mib(used), bytes_to_mib(max)));
+        }
+        (Some(used), None) => {
+            parts.push(format!("heap {} MiB", bytes_to_mib(used)));
+        }
+        _ => {}
     }
     if let Some(rss) = result.get("rssBytes").and_then(Value::as_u64) {
         parts.push(format!("RSS {} MiB", bytes_to_mib(rss)));
@@ -303,6 +313,11 @@ fn bytes_to_mib(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
+struct RunnerLifecycle {
+    shutdown: bool,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
 #[derive(Clone)]
 pub struct CommandRunner {
     stdin: SharedStdin,
@@ -311,8 +326,7 @@ pub struct CommandRunner {
     output: Output,
     workspace_root: Arc<Mutex<Option<String>>>,
     active: Arc<Mutex<HashMap<Value, Option<String>>>>,
-    shutdown: Arc<AtomicBool>,
-    handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    lifecycle: Arc<Mutex<RunnerLifecycle>>,
     timeout_override: Option<Duration>,
 }
 
@@ -331,8 +345,10 @@ impl CommandRunner {
             output,
             workspace_root,
             active: Arc::new(Mutex::new(HashMap::new())),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            handles: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(RunnerLifecycle {
+                shutdown: false,
+                handles: Vec::new(),
+            })),
             timeout_override: None,
         }
     }
@@ -342,13 +358,15 @@ impl CommandRunner {
         self
     }
 
+    fn is_shutdown(&self) -> bool {
+        self.lifecycle.lock().unwrap().shutdown
+    }
+
     pub fn execute(&self, request_id: Value, command: ProxyCommand) {
-        if self.shutdown.load(Ordering::Acquire) {
-            self.output.send_value(&json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32603, "message": "kotlin-lsp-proxy is shutting down"}
-            }));
+        let mut lc = self.lifecycle.lock().unwrap();
+        if lc.shutdown {
+            drop(lc);
+            self.reply_err(&request_id, -32603, "kotlin-lsp-proxy is shutting down");
             return;
         }
 
@@ -363,15 +381,13 @@ impl CommandRunner {
         if let Ok(handle) = builder.spawn(move || {
             runner.run_command(id_for_worker, command);
         }) {
-            let mut handles = self.handles.lock().unwrap();
-            handles.retain(|h| !h.is_finished());
-            handles.push(handle);
-        } else if self.active.lock().unwrap().remove(&request_id).is_some() {
-            self.output.send_value(&json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32603, "message": "Failed to spawn command worker"}
-            }));
+            lc.handles.retain(|h| !h.is_finished());
+            lc.handles.push(handle);
+        } else {
+            drop(lc);
+            if self.active.lock().unwrap().remove(&request_id).is_some() {
+                self.reply_err(&request_id, -32603, "Failed to spawn command worker");
+            }
         }
     }
 
@@ -382,36 +398,45 @@ impl CommandRunner {
 
         if let Some(proxy_id) = maybe_proxy_id {
             self.pending.remove(&proxy_id);
-            let cancel_notif = encode_lsp(&json!({
-                "jsonrpc": "2.0",
-                "method": "$/cancelRequest",
-                "params": {"id": proxy_id}
-            }));
-            let _ = crate::write_shared_stdin(&self.stdin, cancel_notif.as_bytes());
+            self.send_server_cancel(&proxy_id);
         }
 
-        self.output.send_value(&json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": {"code": -32800, "message": "Request cancelled"}
-        }));
+        self.reply_err(request_id, -32800, "Request cancelled");
         true
     }
 
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        let handles: Vec<_> = {
+            let mut lc = self.lifecycle.lock().unwrap();
+            lc.shutdown = true;
+            lc.handles.drain(..).collect()
+        };
         self.pending.clear();
-        let handles: Vec<_> = self.handles.lock().unwrap().drain(..).collect();
         for handle in handles {
             let _ = handle.join();
         }
     }
 
+    fn send_server_cancel(&self, proxy_id: &str) {
+        let cancel_notif = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": {"id": proxy_id}
+        }));
+        let _ = crate::write_shared_stdin(&self.stdin, cancel_notif.as_bytes());
+    }
+
     fn run_command(&self, request_id: Value, command: ProxyCommand) {
         match command {
             ProxyCommand::ClearSourceCache => {
+                if self.is_shutdown() {
+                    if self.active.lock().unwrap().remove(&request_id).is_some() {
+                        self.reply_err(&request_id, -32603, "kotlin-lsp-proxy is shutting down");
+                    }
+                    return;
+                }
                 let res = self.uri_map.clear_cache();
-                if self.active.lock().unwrap().remove(&request_id).is_none() {
+                if self.is_shutdown() || self.active.lock().unwrap().remove(&request_id).is_none() {
                     return;
                 }
                 match res {
@@ -451,6 +476,8 @@ impl CommandRunner {
                             let reason = result
                                 .get("reason")
                                 .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .unwrap_or("Build is not supported for this project");
                             (2, format!("Kotlin LSP: {reason}"))
                         } else {
@@ -504,23 +531,12 @@ impl CommandRunner {
         on_success: impl FnOnce(&Value) -> (i64, String),
     ) {
         let (proxy_id, rx) = self.pending.register();
-        if self.shutdown.load(Ordering::Acquire) {
+        if self.is_shutdown() {
             self.pending.remove(&proxy_id);
             if self.active.lock().unwrap().remove(&request_id).is_some() {
                 self.reply_err(&request_id, -32603, "kotlin-lsp-proxy is shutting down");
             }
             return;
-        }
-
-        {
-            let mut active = self.active.lock().unwrap();
-            match active.get_mut(&request_id) {
-                Some(slot) => *slot = Some(proxy_id.clone()),
-                None => {
-                    self.pending.remove(&proxy_id);
-                    return;
-                }
-            }
         }
 
         let req = encode_lsp(&json!({
@@ -530,7 +546,34 @@ impl CommandRunner {
             "params": params
         }));
 
-        if let Err(err) = crate::write_shared_stdin(&self.stdin, req.as_bytes()) {
+        // Lock `stdin` before `active` so a concurrent `cancel_request` (which drops
+        // `active` before acquiring `stdin`) can never write `$/cancelRequest` before `req`.
+        let write_result = {
+            let mut stdin_guard = self.stdin.lock().unwrap();
+            let registered = {
+                let mut active = self.active.lock().unwrap();
+                match active.get_mut(&request_id) {
+                    Some(slot) => {
+                        *slot = Some(proxy_id.clone());
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if !registered {
+                self.pending.remove(&proxy_id);
+                return;
+            }
+            match stdin_guard.as_mut() {
+                Some(w) => write_raw(&mut **w, req.as_bytes()),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "child stdin closed",
+                )),
+            }
+        };
+
+        if let Err(err) = write_result {
             self.pending.remove(&proxy_id);
             if self.active.lock().unwrap().remove(&request_id).is_some() {
                 let msg = format!("Kotlin LSP: failed to send {}: {err}", command.title());
@@ -572,6 +615,7 @@ impl CommandRunner {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.send_server_cancel(&proxy_id);
                 let msg = format!("Kotlin LSP: {} timed out", command.title());
                 self.notify(1, &msg);
                 self.reply_err(&request_id, -32603, &msg);
@@ -712,6 +756,9 @@ mod tests {
         assert!(should_inject_code_actions(
             &json!({"params": {"context": {"only": ["source.kotlinLsp"]}}})
         ));
+        assert!(should_inject_code_actions(
+            &json!({"params": {"context": {"only": ["quickfix", "source.kotlinLsp"]}}})
+        ));
         for only in [
             json!(["source.organizeImports"]),
             json!(["source.fixAll"]),
@@ -800,6 +847,36 @@ mod tests {
             })))
         );
 
+        // Build warning + fallback from empty line to params.message
+        let build_warn = json!({
+            "jsonrpc": "2.0",
+            "method": "intellij/buildOutput",
+            "params": {"line": "", "message": "Deprecated flag", "category": "warning"}
+        });
+        assert_eq!(
+            translate_server_notification(&build_warn),
+            Some(NotificationTranslation::Log(json!({
+                "jsonrpc": "2.0",
+                "method": "window/logMessage",
+                "params": {"type": 2, "message": "[build] Deprecated flag"}
+            })))
+        );
+
+        // Out-of-range importLog type clamps/defaults to Info (3)
+        let bad_type = json!({
+            "jsonrpc": "2.0",
+            "method": "intellij/importLog",
+            "params": {"type": 99, "message": "Hello"}
+        });
+        assert_eq!(
+            translate_server_notification(&bad_type),
+            Some(NotificationTranslation::Log(json!({
+                "jsonrpc": "2.0",
+                "method": "window/logMessage",
+                "params": {"type": 3, "message": "[import] Hello"}
+            })))
+        );
+
         assert_eq!(
             translate_server_notification(&json!({
                 "jsonrpc": "2.0",
@@ -825,6 +902,10 @@ mod tests {
         assert!(summary.contains("256/2048 MiB"));
         assert!(summary.contains("512 MiB"));
         assert!(summary.contains("40 threads"));
+
+        assert_eq!(format_server_status(&json!({})), "Kotlin LSP: running");
+        let partial = format_server_status(&json!({"heapUsedBytes": 128 * 1024 * 1024}));
+        assert_eq!(partial, "Kotlin LSP: heap 128 MiB");
     }
 
     #[test]
@@ -1007,5 +1088,68 @@ mod tests {
             .collect();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["error"]["code"], -32800);
+    }
+
+    #[test]
+    fn command_runner_handles_build_success_server_error_and_timeout_with_cancel() {
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        let stdin: SharedStdin =
+            Arc::new(Mutex::new(Some(Box::new(CaptureWriter { tx: stdin_tx }))));
+        let pending = Arc::new(PendingResponses::new());
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let output = Output::start_with_writer(Box::new(VecWriter(Arc::clone(&out_buf))));
+        let ws_root = Arc::new(Mutex::new(Some("/workspace/demo".to_string())));
+        let uri_map = UriMap::new(std::env::temp_dir().join("kotlin-lsp-cmd-err"));
+
+        let runner = CommandRunner::new(
+            Arc::clone(&stdin),
+            Arc::clone(&pending),
+            uri_map,
+            output.clone(),
+            ws_root,
+        )
+        .with_timeout(Duration::from_millis(80));
+
+        // 1. Successful buildProject
+        runner.execute(json!(301), ProxyCommand::BuildProject);
+        let chunk1 = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let id1 = read_all_messages(&chunk1)[0]["id"].as_str().unwrap().to_string();
+        pending.complete(&id1, json!({"jsonrpc": "2.0", "id": id1, "result": {}}));
+
+        // 2. Server JSON-RPC error on reimportProject
+        runner.execute(json!(302), ProxyCommand::ReimportProject);
+        let chunk2 = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let id2 = read_all_messages(&chunk2)[0]["id"].as_str().unwrap().to_string();
+        pending.complete(
+            &id2,
+            json!({"jsonrpc": "2.0", "id": id2, "error": {"code": -32000, "message": "Gradle broken"}}),
+        );
+
+        // 3. Timeout on serverStatus -> forwards $/cancelRequest and returns timeout error
+        runner.execute(json!(303), ProxyCommand::ServerStatus);
+        let chunk3 = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let id3 = read_all_messages(&chunk3)[0]["id"].as_str().unwrap().to_string();
+        let cancel_chunk = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cancel_msgs = read_all_messages(&cancel_chunk);
+        assert_eq!(cancel_msgs[0]["method"], "$/cancelRequest");
+        assert_eq!(cancel_msgs[0]["params"]["id"], id3);
+
+        runner.shutdown();
+        output.shutdown();
+
+        let msgs = read_all_messages(&out_buf.lock().unwrap());
+        let r301 = msgs.iter().find(|m| m.get("id") == Some(&json!(301))).unwrap();
+        assert!(r301.get("error").is_none());
+        assert!(msgs.iter().any(|m| {
+            m.get("method").and_then(Value::as_str) == Some("window/showMessage")
+                && m.pointer("/params/message").and_then(Value::as_str) == Some("Kotlin LSP: build finished")
+        }));
+
+        let r302 = msgs.iter().find(|m| m.get("id") == Some(&json!(302))).unwrap();
+        assert_eq!(r302["error"]["code"], -32000);
+        assert!(r302["error"]["message"].as_str().unwrap().contains("Gradle broken"));
+
+        let r303 = msgs.iter().find(|m| m.get("id") == Some(&json!(303))).unwrap();
+        assert!(r303["error"]["message"].as_str().unwrap().contains("timed out"));
     }
 }
