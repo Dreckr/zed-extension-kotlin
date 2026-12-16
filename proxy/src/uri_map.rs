@@ -18,6 +18,7 @@ const FNV_PRIME: u64 = 0x100000001b3;
 pub struct UriMap {
     cache_dir: PathBuf,
     marker: String,
+    forward: Arc<Mutex<HashMap<String, String>>>,
     reverse: Arc<Mutex<HashMap<PathBuf, String>>>,
 }
 
@@ -32,6 +33,7 @@ impl UriMap {
         Self {
             cache_dir: canonical,
             marker,
+            forward: Arc::new(Mutex::new(HashMap::new())),
             reverse: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -80,12 +82,17 @@ impl UriMap {
         }
 
         let key = canonicalize_best_effort(&out_path);
+        let file_uri = path_to_file_uri(&key);
         self.reverse
             .lock()
             .unwrap()
-            .insert(key.clone(), original_uri.to_string());
+            .insert(key, original_uri.to_string());
+        self.forward
+            .lock()
+            .unwrap()
+            .insert(original_uri.to_string(), file_uri.clone());
 
-        Some(path_to_file_uri(&key))
+        Some(file_uri)
     }
 
     pub fn lookup_original_uri(&self, file_uri: &str) -> Option<String> {
@@ -118,6 +125,133 @@ impl UriMap {
         let canonical = canonicalize_best_effort(&path);
         let cache_root = canonicalize_best_effort(&self.cache_dir);
         canonical.starts_with(&cache_root)
+    }
+
+    pub fn register_decompiled(
+        &self,
+        raw_uri: &str,
+        code: &str,
+        language: Option<&str>,
+    ) -> Option<String> {
+        fs::create_dir_all(&self.cache_dir).ok()?;
+        let (stem, hash) = decompiled_stem_and_hash(raw_uri);
+        let ext = decompile_extension(raw_uri, language);
+        let dir = canonicalize_best_effort(&self.cache_dir);
+        let out_path = dir.join(format!("{stem}-{hash:016x}.{ext}"));
+
+        if !out_path.exists() {
+            fs::write(&out_path, code.as_bytes()).ok()?;
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(&out_path, perms);
+            }
+        }
+
+        let sidecar = sidecar_path(&out_path);
+        let needs_sidecar = fs::read_to_string(&sidecar)
+            .ok()
+            .map(|s| s.trim() != raw_uri)
+            .unwrap_or(true);
+        if needs_sidecar {
+            let _ = fs::write(&sidecar, raw_uri.as_bytes());
+        }
+
+        let key = canonicalize_best_effort(&out_path);
+        let file_uri = path_to_file_uri(&key);
+        self.reverse
+            .lock()
+            .unwrap()
+            .insert(key, raw_uri.to_string());
+        self.forward
+            .lock()
+            .unwrap()
+            .insert(raw_uri.to_string(), file_uri.clone());
+        Some(file_uri)
+    }
+
+    pub fn lookup_cached_decompiled(&self, raw_uri: &str) -> Option<String> {
+        if let Some(uri) = self.forward.lock().unwrap().get(raw_uri).cloned() {
+            return Some(uri);
+        }
+
+        let (stem, hash) = decompiled_stem_and_hash(raw_uri);
+        let dir = canonicalize_best_effort(&self.cache_dir);
+        for ext in ["kt", "java", "txt"] {
+            let candidate = dir.join(format!("{stem}-{hash:016x}.{ext}"));
+            if !candidate.is_file() {
+                continue;
+            }
+            let sidecar = sidecar_path(&candidate);
+            let matches = fs::read_to_string(&sidecar)
+                .ok()
+                .is_some_and(|s| s.trim() == raw_uri);
+            if matches {
+                let key = canonicalize_best_effort(&candidate);
+                let file_uri = path_to_file_uri(&key);
+                self.reverse
+                    .lock()
+                    .unwrap()
+                    .insert(key, raw_uri.to_string());
+                self.forward
+                    .lock()
+                    .unwrap()
+                    .insert(raw_uri.to_string(), file_uri.clone());
+                return Some(file_uri);
+            }
+        }
+        None
+    }
+}
+
+fn decompiled_stem_and_hash(raw_uri: &str) -> (String, u64) {
+    let segment = raw_uri
+        .rsplit(['/', '\\', '!'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("Decompiled");
+    let decoded = percent_decode(segment);
+    let raw_stem = decoded
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&decoded);
+    let clean: String = raw_stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = if clean.is_empty() {
+        "Decompiled".to_string()
+    } else {
+        clean
+    };
+    let hash = fnv1a_64(&[raw_uri.as_bytes()]);
+    (stem, hash)
+}
+
+fn decompile_extension(raw_uri: &str, language: Option<&str>) -> &'static str {
+    if let Some(lang) = language {
+        if lang.eq_ignore_ascii_case("kotlin") {
+            return "kt";
+        }
+        if lang.eq_ignore_ascii_case("java") {
+            return "java";
+        }
+    }
+    let lower = raw_uri.to_ascii_lowercase();
+    if lower.ends_with(".kotlin_builtins")
+        || lower.ends_with(".kotlin_metadata")
+        || lower.ends_with(".knm")
+    {
+        "kt"
+    } else if lower.ends_with(".class") || lower.starts_with("jrt:") {
+        "java"
+    } else {
+        "txt"
     }
 }
 
@@ -403,5 +537,52 @@ mod tests {
             path_to_file_uri(Path::new(r"\\?\UNC\server\share\Boolean-0123.kt")),
             "file://server/share/Boolean-0123.kt"
         );
+    }
+
+    #[test]
+    fn registers_and_reloads_decompiled_kotlin_java_and_jrt_files() {
+        let root = env::temp_dir().join(format!("kotlin-lsp-dec-{}", std::process::id()));
+        cleanup_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("kotlin-lsp-sources");
+
+        let kt_uri = "jar:///opt/kotlin/lib/util-8.jar!/kotlin/kotlin.kotlin_builtins";
+        let jrt_uri = "jrt:///opt/jdk!/java.base/java/lang/String.class";
+
+        let map1 = UriMap::new(cache.clone());
+        let kt_file = map1
+            .register_decompiled(kt_uri, "package kotlin\nclass Boolean", Some("kotlin"))
+            .unwrap();
+        assert!(kt_file.ends_with(".kt"));
+        assert!(kt_file.contains("kotlin-"));
+        assert_eq!(
+            map1.lookup_cached_decompiled(kt_uri).as_deref(),
+            Some(kt_file.as_str())
+        );
+        assert_eq!(map1.lookup_original_uri(&kt_file).as_deref(), Some(kt_uri));
+
+        let jrt_file = map1
+            .register_decompiled(jrt_uri, "public final class String {}", Some("java"))
+            .unwrap();
+        assert!(jrt_file.ends_with(".java"));
+        assert!(jrt_file.contains("String-"));
+
+        // Cold restart: fresh UriMap finds cached .kt and .java via disk + verified .uri sidecar
+        let map2 = UriMap::new(cache.clone());
+        assert_eq!(
+            map2.lookup_cached_decompiled(kt_uri).as_deref(),
+            Some(kt_file.as_str())
+        );
+        assert_eq!(
+            map2.lookup_cached_decompiled(jrt_uri).as_deref(),
+            Some(jrt_file.as_str())
+        );
+
+        // Corrupted/mismatched sidecar must NOT return a stale cache hit
+        let extracted = file_uri_to_path(&kt_file).unwrap();
+        fs::write(sidecar_path(&extracted), "jar:///other.jar!/Other.class").unwrap();
+        assert_eq!(UriMap::new(cache).lookup_cached_decompiled(kt_uri), None);
+
+        cleanup_dir(&root);
     }
 }
