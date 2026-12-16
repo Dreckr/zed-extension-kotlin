@@ -100,6 +100,29 @@ You can pass JVM flags via `settings.jvm_args` (either an array of strings or a 
 
 `settings.proxy_path` is optional and overrides the auto-downloaded `kotlin-lsp-proxy` binary (useful when testing a local build).
 
+##### Proxy Code Actions (Opt-In)
+
+By default, `kotlin-lsp-proxy` leaves the Code Actions menu (`Cmd+.` / `Ctrl+.`) untouched. To expose IntelliJ workspace commands inside Code Actions, enable `settings.proxy_code_actions`:
+
+```json
+{
+  "lsp": {
+    "kotlin-lsp": {
+      "settings": {
+        "proxy_code_actions": true
+      }
+    }
+  }
+}
+```
+
+When enabled, the following `Kotlin LSP: ...` actions appear in the Code Actions menu (strictly excluded from `source.organizeImports`, `quickfix`, and format-on-save):
+- **Kotlin LSP: Reimport Project** (`intellij/reloadWorkspace`)
+- **Kotlin LSP: Build Project** (`intellij.build`)
+- **Kotlin LSP: Export Workspace (workspace.json)** (`exportWorkspace`)
+- **Kotlin LSP: Clear Decompiled Source Cache** (clears cached files under `<temp>/kotlin-lsp-sources/`)
+- **Kotlin LSP: Server Status** (`intellij/serverStatus`)
+
 ##### Manual Binary Override
 
 To use a manually extracted release without putting `kotlin-lsp` on your `PATH`, point `binary.path` to `bin/intellij-server` (or `bin/intellij-server.exe` on Windows) inside the extracted archive:
