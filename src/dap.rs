@@ -743,10 +743,19 @@ fn detect_jvm_static_main_owner(clean_source: &str) -> Option<String> {
             }
             KotlinToken::Ident(word) if paren_depth == 0 => {
                 if brace_depth == 0 && (word == "class" || word == "object") {
-                    if let Some(KotlinToken::Ident(name)) = tokens.get(i + 1) {
-                        pending_top = Some((name.clone(), word == "object"));
-                        i += 2;
-                        continue;
+                    let preceded_by_other =
+                        i > 0 && matches!(tokens.get(i - 1), Some(KotlinToken::Other | KotlinToken::Dot));
+                    if !preceded_by_other {
+                        if let Some(KotlinToken::Ident(name)) = tokens.get(i + 1) {
+                            if !matches!(
+                                name.as_str(),
+                                "val" | "var" | "fun" | "class" | "object" | "interface" | "typealias" | "package" | "import"
+                            ) {
+                                pending_top = Some((name.clone(), word == "object"));
+                                i += 2;
+                                continue;
+                            }
+                        }
                     }
                 } else if brace_depth == 1
                     && word == "companion"
@@ -777,6 +786,9 @@ fn detect_jvm_static_main_owner(clean_source: &str) -> Option<String> {
                         }
                     }
                     saw_jvm_static = false;
+                    if brace_depth == 1 {
+                        pending_companion = false;
+                    }
                     i += 3;
                     continue;
                 } else if matches!(
@@ -784,6 +796,11 @@ fn detect_jvm_static_main_owner(clean_source: &str) -> Option<String> {
                     "val" | "var" | "class" | "interface" | "object" | "typealias" | "fun"
                 ) {
                     saw_jvm_static = false;
+                    if brace_depth == 0 {
+                        pending_top = None;
+                    } else if brace_depth == 1 {
+                        pending_companion = false;
+                    }
                 }
                 i += 1;
             }
@@ -1608,6 +1625,13 @@ mod tests {
         assert_eq!(
             derive_kotlin_main_class("/w/Entry.kt", fake_src).as_deref(),
             Some("com.ex.EntryKt")
+        );
+
+        // Bodyless companion object + nested object or ::class reference must not misclassify
+        let edge_src = "package com.ex\nval ref = String::class\nclass Outer {\n  companion object\n  object Inner {\n    @JvmStatic fun main(args: Array<String>) {}\n  }\n}\n";
+        assert_eq!(
+            derive_kotlin_main_class("/w/Outer.kt", edge_src).as_deref(),
+            Some("com.ex.OuterKt")
         );
 
         // testMode: true skips mainClass derivation and requires file or testClass

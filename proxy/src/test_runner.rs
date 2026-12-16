@@ -252,7 +252,7 @@ impl TestDebugProcess {
                                 if !stopped_bg.load(Ordering::Acquire) {
                                     emit_dap_output(&cw, category, &line);
                                 }
-                                let mut st = ready_bg.0.lock().unwrap();
+                                let mut st = ready_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                                 if !st.jdwp_ready {
                                     let trimmed = line.trim_end();
                                     if !trimmed.is_empty() {
@@ -269,7 +269,7 @@ impl TestDebugProcess {
                             }
                         }
                     }
-                    let mut st = ready_bg.0.lock().unwrap();
+                    let mut st = ready_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.closed_streams += 1;
                     ready_bg.1.notify_all();
                 });
@@ -277,7 +277,7 @@ impl TestDebugProcess {
 
         let deadline = Instant::now() + ready_timeout;
         let wait_result: Result<(), String> = {
-            let mut st = ready.0.lock().unwrap();
+            let mut st = ready.0.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if st.jdwp_ready {
                     break Ok(());
@@ -308,7 +308,10 @@ impl TestDebugProcess {
                     ));
                 }
                 let step = (deadline - now).min(Duration::from_millis(200));
-                let (guard, _) = ready.1.wait_timeout(st, step).unwrap();
+                let (guard, _) = ready
+                    .1
+                    .wait_timeout(st, step)
+                    .unwrap_or_else(|e| e.into_inner());
                 st = guard;
             }
         };
@@ -333,7 +336,12 @@ impl TestDebugProcess {
 impl Drop for TestDebugProcess {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
-        if let Some(mut child) = self.child.lock().unwrap().take() {
+        if let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             #[cfg(unix)]
             {
                 let pid = child.id();
@@ -696,7 +704,24 @@ pub fn render_gradle_init_script(
     body.push_str("allprojects { proj ->\n");
     body.push_str("    proj.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { t ->\n");
     body.push_str("        t.outputs.upToDateWhen { false }\n");
-    body.push_str(&format!("        t.jvmArgs({})\n", groovy_single_quoted(&jdwp)));
+    body.push_str("        t.maxParallelForks = 1\n");
+    body.push_str("        t.testLogging.showStandardStreams = true\n");
+    body.push_str("        if (t.metaClass.respondsTo(t, 'getDebugOptions')) {\n");
+    body.push_str("            t.debug = true\n");
+    body.push_str("            def opts = t.debugOptions\n");
+    body.push_str("            opts.enabled.set(true)\n");
+    body.push_str("            if (opts.metaClass.respondsTo(opts, 'getHost')) {\n");
+    body.push_str("                opts.host.set('127.0.0.1')\n");
+    body.push_str("            }\n");
+    body.push_str(&format!("            opts.port.set({port})\n"));
+    body.push_str("            opts.server.set(true)\n");
+    body.push_str("            opts.suspend.set(true)\n");
+    body.push_str("        } else {\n");
+    body.push_str(&format!(
+        "            t.jvmArgs({})\n",
+        groovy_single_quoted(&jdwp)
+    ));
+    body.push_str("        }\n");
     for arg in vm_args {
         if !arg.trim().is_empty() {
             body.push_str(&format!("        t.jvmArgs({})\n", groovy_single_quoted(arg)));
@@ -1171,6 +1196,10 @@ class WordCalcSpec : WordSpec({
             &[("FOO".to_string(), "bar's".to_string())],
         );
         assert!(script.contains("t.outputs.upToDateWhen { false }"));
+        assert!(script.contains("t.maxParallelForks = 1"));
+        assert!(script.contains("t.testLogging.showStandardStreams = true"));
+        assert!(script.contains("opts.port.set(54321)"));
+        assert!(script.contains("if (opts.metaClass.respondsTo(opts, 'getHost'))"));
         assert!(script.contains("address=127.0.0.1:54321"));
         assert!(script.contains("t.jvmArgs('-Xmx1g')"));
         assert!(script.contains("t.systemProperty('kotest.filter.tests', '^(?:*calc\\'s \\\\$1)$')"));
