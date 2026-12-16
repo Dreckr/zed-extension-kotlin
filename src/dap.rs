@@ -520,11 +520,288 @@ fn kotlin_file_facade_name(file_path: &str) -> Option<String> {
     Some(sanitized)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum KotlinToken {
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    At,
+    Dot,
+    Ident(String),
+    Other,
+}
+
+fn tokenize_kotlin_code(clean_source: &str) -> Vec<KotlinToken> {
+    let bytes = clean_source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Skip raw strings """..."""
+        if i + 2 < bytes.len() && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            i += 3;
+            while i < bytes.len() {
+                if i + 2 < bytes.len()
+                    && bytes[i] == b'"'
+                    && bytes[i + 1] == b'"'
+                    && bytes[i + 2] == b'"'
+                {
+                    if i + 3 < bytes.len() && bytes[i + 3] == b'"' {
+                        i += 1;
+                    } else {
+                        i += 3;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(KotlinToken::Other);
+            continue;
+        }
+        // Skip double-quoted strings "..."
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(KotlinToken::Other);
+            continue;
+        }
+        // Skip char literals '...'
+        if bytes[i] == b'\'' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(KotlinToken::Other);
+            continue;
+        }
+        // Backticked identifier `foo`
+        if bytes[i] == b'`' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            let ident = clean_source[start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            tokens.push(KotlinToken::Ident(ident));
+            continue;
+        }
+
+        let ch = clean_source[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '{' => {
+                tokens.push(KotlinToken::LBrace);
+                i += 1;
+            }
+            '}' => {
+                tokens.push(KotlinToken::RBrace);
+                i += 1;
+            }
+            '(' => {
+                tokens.push(KotlinToken::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(KotlinToken::RParen);
+                i += 1;
+            }
+            '@' => {
+                tokens.push(KotlinToken::At);
+                i += 1;
+            }
+            '.' => {
+                tokens.push(KotlinToken::Dot);
+                i += 1;
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                i += c.len_utf8();
+                while i < bytes.len() {
+                    let next = clean_source[i..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(KotlinToken::Ident(clean_source[start..i].to_string()));
+            }
+            _ => {
+                tokens.push(KotlinToken::Other);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    tokens
+}
+
+fn detect_jvm_static_main_owner(clean_source: &str) -> Option<String> {
+    let tokens = tokenize_kotlin_code(clean_source);
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut pending_top: Option<(String, bool)> = None;
+    let mut current_top: Option<(String, bool)> = None;
+    let mut pending_companion = false;
+    let mut in_companion = false;
+    let mut saw_jvm_static = false;
+    let mut jvm_static_owner: Option<String> = None;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            KotlinToken::LParen => {
+                paren_depth += 1;
+                i += 1;
+            }
+            KotlinToken::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            KotlinToken::LBrace => {
+                if brace_depth == 0 {
+                    current_top = pending_top.take();
+                } else if brace_depth == 1 && pending_companion {
+                    in_companion = true;
+                    pending_companion = false;
+                }
+                brace_depth += 1;
+                saw_jvm_static = false;
+                i += 1;
+            }
+            KotlinToken::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth < 2 {
+                    in_companion = false;
+                    pending_companion = false;
+                }
+                if brace_depth == 0 {
+                    current_top = None;
+                    pending_top = None;
+                }
+                saw_jvm_static = false;
+                i += 1;
+            }
+            KotlinToken::At if paren_depth == 0 => {
+                // Check `@JvmStatic` or `@kotlin.jvm.JvmStatic`
+                let is_simple = matches!(
+                    tokens.get(i + 1),
+                    Some(KotlinToken::Ident(name)) if name == "JvmStatic"
+                );
+                let is_fqn = matches!(
+                    (
+                        tokens.get(i + 1),
+                        tokens.get(i + 2),
+                        tokens.get(i + 3),
+                        tokens.get(i + 4),
+                        tokens.get(i + 5)
+                    ),
+                    (
+                        Some(KotlinToken::Ident(a)),
+                        Some(KotlinToken::Dot),
+                        Some(KotlinToken::Ident(b)),
+                        Some(KotlinToken::Dot),
+                        Some(KotlinToken::Ident(c)),
+                    ) if a == "kotlin" && b == "jvm" && c == "JvmStatic"
+                );
+                if is_simple {
+                    saw_jvm_static = true;
+                    i += 2;
+                } else if is_fqn {
+                    saw_jvm_static = true;
+                    i += 6;
+                } else {
+                    i += 1;
+                }
+            }
+            KotlinToken::Ident(word) if paren_depth == 0 => {
+                if brace_depth == 0 && (word == "class" || word == "object") {
+                    if let Some(KotlinToken::Ident(name)) = tokens.get(i + 1) {
+                        pending_top = Some((name.clone(), word == "object"));
+                        i += 2;
+                        continue;
+                    }
+                } else if brace_depth == 1
+                    && word == "companion"
+                    && matches!(tokens.get(i + 1), Some(KotlinToken::Ident(n)) if n == "object")
+                {
+                    if matches!(current_top, Some((_, false))) {
+                        pending_companion = true;
+                    }
+                    i += 2;
+                    continue;
+                } else if word == "fun"
+                    && matches!(tokens.get(i + 1), Some(KotlinToken::Ident(n)) if n == "main")
+                    && matches!(tokens.get(i + 2), Some(KotlinToken::LParen))
+                {
+                    if brace_depth == 0 {
+                        // Top-level `fun main` always takes precedence (FileKt / @file:JvmName).
+                        return None;
+                    }
+                    if saw_jvm_static && jvm_static_owner.is_none() {
+                        match (&current_top, brace_depth, in_companion) {
+                            (Some((name, true)), 1, _) => {
+                                jvm_static_owner = Some(name.clone());
+                            }
+                            (Some((name, false)), 2, true) => {
+                                jvm_static_owner = Some(name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    saw_jvm_static = false;
+                    i += 3;
+                    continue;
+                } else if matches!(
+                    word.as_str(),
+                    "val" | "var" | "class" | "interface" | "object" | "typealias" | "fun"
+                ) {
+                    saw_jvm_static = false;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    jvm_static_owner
+}
+
 pub fn derive_kotlin_main_class(file_path: &str, source: &str) -> Option<String> {
     let clean = strip_kotlin_comments(source);
     let pkg = extract_package_name(&clean);
-    let class_name =
-        extract_file_jvm_name(&clean).or_else(|| kotlin_file_facade_name(file_path))?;
+    let class_name = detect_jvm_static_main_owner(&clean)
+        .or_else(|| extract_file_jvm_name(&clean))
+        .or_else(|| kotlin_file_facade_name(file_path))?;
     Some(match pkg {
         Some(p) => format!("{p}.{class_name}"),
         None => class_name,
@@ -645,6 +922,10 @@ pub fn normalize_dap_config(
 
     match request_kind {
         StartDebuggingRequestArgumentsRequest::Launch => {
+            let is_test_mode = obj
+                .get("testMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut has_main_class = obj
                 .get("mainClass")
                 .and_then(Value::as_str)
@@ -653,7 +934,7 @@ pub fn normalize_dap_config(
                 .get("file")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
-            if !has_main_class {
+            if !is_test_mode && !has_main_class {
                 if let Some(file) = obj
                     .get("file")
                     .and_then(Value::as_str)
@@ -671,7 +952,18 @@ pub fn normalize_dap_config(
                     }
                 }
             }
-            if !has_main_class && !has_file {
+            if is_test_mode {
+                let has_test_class = obj
+                    .get("testClass")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_file && !has_test_class {
+                    return Err(
+                        "Kotlin test debug configuration requires 'file' or 'testClass'"
+                            .to_string(),
+                    );
+                }
+            } else if !has_main_class && !has_file {
                 return Err(
                     "Kotlin launch debug configuration requires 'mainClass' or 'file'".to_string(),
                 );
@@ -764,31 +1056,62 @@ pub fn create_locator_scenario(
         return None;
     }
 
-    let full_cmd = if build_task.args.is_empty() {
-        build_task.command.clone()
-    } else {
-        format!("{} {}", build_task.command, build_task.args.join(" "))
+    let config = match build_task.label.as_str() {
+        "test $ZED_CUSTOM_kotlin_class_name.$ZED_CUSTOM_kotlin_method_name" => json!({
+            "request": "launch",
+            "testMode": true,
+            "file": "$ZED_FILE",
+            "testClass": "$ZED_CUSTOM_kotlin_class_name",
+            "testOuterClass": "${ZED_CUSTOM_kotlin_outer_class_name:}",
+            "testMethod": "$ZED_CUSTOM_kotlin_method_name"
+        }),
+        "test $ZED_CUSTOM_kotlin_kotest_name" => json!({
+            "request": "launch",
+            "testMode": true,
+            "file": "$ZED_FILE",
+            "kotestName": "$ZED_CUSTOM_kotlin_kotest_name",
+            "testRow": "$ZED_ROW"
+        }),
+        "test $ZED_CUSTOM_kotlin_class_name" => json!({
+            "request": "launch",
+            "testMode": true,
+            "file": "$ZED_FILE",
+            "testClass": "$ZED_CUSTOM_kotlin_class_name",
+            "testOuterClass": "${ZED_CUSTOM_kotlin_outer_class_name:}"
+        }),
+        "test current file ($ZED_STEM)" => json!({
+            "request": "launch",
+            "testMode": true,
+            "file": "$ZED_FILE",
+            "testClass": "$ZED_STEM"
+        }),
+        _ => {
+            let full_cmd = if build_task.args.is_empty() {
+                build_task.command.clone()
+            } else {
+                format!("{} {}", build_task.command, build_task.args.join(" "))
+            };
+            let is_main_task = build_task.label == "run main"
+                || full_cmd.contains(":run")
+                || full_cmd.contains("gradlew run")
+                || full_cmd.contains("gradle run")
+                || full_cmd.contains("exec:java")
+                || full_cmd.contains("kotlin \"$ZED_FILE\"");
+            if !is_main_task {
+                return None;
+            }
+            json!({
+                "request": "launch",
+                "file": "$ZED_FILE"
+            })
+        }
     };
-    let is_main_task = build_task.label == "run main"
-        || full_cmd.contains(":run")
-        || full_cmd.contains("gradlew run")
-        || full_cmd.contains("gradle run")
-        || full_cmd.contains("exec:java")
-        || full_cmd.contains("kotlin \"$ZED_FILE\"");
-
-    if !is_main_task {
-        return None;
-    }
 
     Some(DebugScenario {
         label: resolved_label.to_string(),
         adapter: ADAPTER_NAME.to_string(),
         build: None,
-        config: json!({
-            "request": "launch",
-            "file": "$ZED_FILE"
-        })
-        .to_string(),
+        config: config.to_string(),
         tcp_connection: None,
     })
 }
@@ -1157,14 +1480,14 @@ mod tests {
         );
 
         let test_task = TaskTemplate {
-            label: "test FooTest".to_string(),
-            command: "./gradlew test --tests FooTest".to_string(),
+            label: "run all tests".to_string(),
+            command: "./gradlew test".to_string(),
             args: vec![],
             env: vec![],
             cwd: None,
         };
         assert!(
-            create_locator_scenario(LOCATOR_NAME, &test_task, "Debug test", ADAPTER_NAME).is_none()
+            create_locator_scenario(LOCATOR_NAME, &test_task, "Debug all", ADAPTER_NAME).is_none()
         );
         assert!(
             create_locator_scenario("other", &main_task, "Debug main", ADAPTER_NAME).is_none()
@@ -1172,5 +1495,143 @@ mod tests {
         assert!(
             create_locator_scenario(LOCATOR_NAME, &main_task, "Debug main", "Java").is_none()
         );
+
+        // JUnit single test method locator
+        let junit_method = TaskTemplate {
+            label: "test $ZED_CUSTOM_kotlin_class_name.$ZED_CUSTOM_kotlin_method_name".to_string(),
+            command: "sh".to_string(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+        };
+        let jm_loc = create_locator_scenario(
+            LOCATOR_NAME,
+            &junit_method,
+            "test FooTest.bar",
+            ADAPTER_NAME,
+        )
+        .unwrap();
+        let jm_cfg: Value = serde_json::from_str(&jm_loc.config).unwrap();
+        assert_eq!(jm_cfg["testMode"], true);
+        assert_eq!(jm_cfg["testClass"], "$ZED_CUSTOM_kotlin_class_name");
+        assert_eq!(jm_cfg["testMethod"], "$ZED_CUSTOM_kotlin_method_name");
+
+        // Kotest specific test / group locator
+        let kotest_test = TaskTemplate {
+            label: "test $ZED_CUSTOM_kotlin_kotest_name".to_string(),
+            command: "sh".to_string(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+        };
+        let kt_loc = create_locator_scenario(
+            LOCATOR_NAME,
+            &kotest_test,
+            "test adds two numbers",
+            ADAPTER_NAME,
+        )
+        .unwrap();
+        let kt_cfg: Value = serde_json::from_str(&kt_loc.config).unwrap();
+        assert_eq!(kt_cfg["testMode"], true);
+        assert_eq!(kt_cfg["kotestName"], "$ZED_CUSTOM_kotlin_kotest_name");
+        assert_eq!(kt_cfg["testRow"], "$ZED_ROW");
+
+        // JUnit class / Kotest spec class locator
+        let class_task = TaskTemplate {
+            label: "test $ZED_CUSTOM_kotlin_class_name".to_string(),
+            command: "sh".to_string(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+        };
+        let cls_loc =
+            create_locator_scenario(LOCATOR_NAME, &class_task, "test CalcSpec", ADAPTER_NAME)
+                .unwrap();
+        let cls_cfg: Value = serde_json::from_str(&cls_loc.config).unwrap();
+        assert_eq!(cls_cfg["testMode"], true);
+        assert_eq!(cls_cfg["testClass"], "$ZED_CUSTOM_kotlin_class_name");
+
+        // Universal test current file locator
+        let cur_file_task = TaskTemplate {
+            label: "test current file ($ZED_STEM)".to_string(),
+            command: "sh".to_string(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+        };
+        let cf_loc = create_locator_scenario(
+            LOCATOR_NAME,
+            &cur_file_task,
+            "test current file (CustomSpec)",
+            ADAPTER_NAME,
+        )
+        .unwrap();
+        let cf_cfg: Value = serde_json::from_str(&cf_loc.config).unwrap();
+        assert_eq!(cf_cfg["testMode"], true);
+        assert_eq!(cf_cfg["testClass"], "$ZED_STEM");
+    }
+
+    #[test]
+    fn derives_jvm_static_object_and_companion_main_class_and_normalizes_test_mode() {
+        // object App { @JvmStatic fun main(...) }
+        let obj_src =
+            "package com.ex\nobject Server {\n  @JvmStatic\n  fun main(args: Array<String>) {}\n}\n";
+        assert_eq!(
+            derive_kotlin_main_class("/w/Main.kt", obj_src).as_deref(),
+            Some("com.ex.Server")
+        );
+
+        // class App { companion object Entry { @kotlin.jvm.JvmStatic fun main(...) } }
+        let comp_src = "package com.ex\nclass App(val x: Int) : Base() {\n  companion object Entry {\n    @kotlin.jvm.JvmStatic\n    @Suppress(\"unused\")\n    public fun main(args: Array<String>) {}\n  }\n}\n";
+        assert_eq!(
+            derive_kotlin_main_class("/w/AppFile.kt", comp_src).as_deref(),
+            Some("com.ex.App")
+        );
+
+        // companion object WITHOUT @JvmStatic falls back to file facade
+        let no_static =
+            "package com.ex\nclass App {\n  companion object {\n    fun main(args: Array<String>) {}\n  }\n}\n";
+        assert_eq!(
+            derive_kotlin_main_class("/w/App.kt", no_static).as_deref(),
+            Some("com.ex.AppKt")
+        );
+
+        // Top-level fun main takes precedence over object @JvmStatic fun main in same file
+        let both_src = "package com.ex\nfun main() {}\nobject Helper { @JvmStatic fun main(args: Array<String>) {} }\n";
+        assert_eq!(
+            derive_kotlin_main_class("/w/Entry.kt", both_src).as_deref(),
+            Some("com.ex.EntryKt")
+        );
+
+        // @JvmStatic inside raw string / comment is ignored
+        let fake_src = "package com.ex\nval doc = \"\"\"object Fake { @JvmStatic fun main() {} }\"\"\"\n// object AlsoFake { @JvmStatic fun main() {} }\n";
+        assert_eq!(
+            derive_kotlin_main_class("/w/Entry.kt", fake_src).as_deref(),
+            Some("com.ex.EntryKt")
+        );
+
+        // testMode: true skips mainClass derivation and requires file or testClass
+        let mut read_called = false;
+        let test_norm = normalize_dap_config(
+            json!({"request": "launch", "testMode": true, "file": "/work/proj/src/Test.kt"}),
+            StartDebuggingRequestArgumentsRequest::Launch,
+            "/work/proj",
+            |_| {
+                read_called = true;
+                None
+            },
+        )
+        .unwrap();
+        assert!(!read_called);
+        assert!(test_norm.get("mainClass").is_none());
+        assert_eq!(test_norm["testMode"], true);
+
+        assert!(normalize_dap_config(
+            json!({"request": "launch", "testMode": true}),
+            StartDebuggingRequestArgumentsRequest::Launch,
+            "/work/proj",
+            |_| None
+        )
+        .is_err());
     }
 }

@@ -99,6 +99,33 @@
         "noDebug": {
           "type": "boolean",
           "description": "Run without attaching the debugger."
+        },
+        "testMode": {
+          "type": "boolean",
+          "description": "Launch a Gradle/Maven test run with JDWP and auto-attach via kotlin-lsp-proxy."
+        },
+        "testClass": {
+          "type": "string",
+          "description": "Test class or Kotest spec simple name (used with testMode)."
+        },
+        "testOuterClass": {
+          "type": "string",
+          "description": "Enclosing outer test class name for JUnit @Nested tests (used with testMode)."
+        },
+        "testMethod": {
+          "type": "string",
+          "description": "Test method name for single-method JUnit debugging (used with testMode)."
+        },
+        "kotestName": {
+          "type": "string",
+          "description": "Kotest test or group name to filter via kotest.filter.tests (used with testMode)."
+        },
+        "testRow": {
+          "oneOf": [
+            { "type": "integer" },
+            { "type": "string" }
+          ],
+          "description": "1-based line number of the Kotest test or group for ancestor resolution."
         }
       },
       "required": ["request"]
