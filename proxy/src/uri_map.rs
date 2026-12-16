@@ -18,6 +18,7 @@ const FNV_PRIME: u64 = 0x100000001b3;
 pub struct UriMap {
     cache_dir: PathBuf,
     marker: String,
+    io_lock: Arc<Mutex<()>>,
     forward: Arc<Mutex<HashMap<String, String>>>,
     reverse: Arc<Mutex<HashMap<PathBuf, String>>>,
 }
@@ -33,6 +34,7 @@ impl UriMap {
         Self {
             cache_dir: canonical,
             marker,
+            io_lock: Arc::new(Mutex::new(())),
             forward: Arc::new(Mutex::new(HashMap::new())),
             reverse: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -60,6 +62,7 @@ impl UriMap {
         archive_path: &str,
         inner: &str,
     ) -> Option<String> {
+        let _io = self.io_lock.lock().unwrap();
         fs::create_dir_all(&self.cache_dir).ok()?;
         let out_path = self.cache_path_for(archive_path, inner);
 
@@ -133,6 +136,7 @@ impl UriMap {
         code: &str,
         language: Option<&str>,
     ) -> Option<String> {
+        let _io = self.io_lock.lock().unwrap();
         fs::create_dir_all(&self.cache_dir).ok()?;
         let (stem, hash) = decompiled_stem_and_hash(raw_uri);
         let ext = decompile_extension(raw_uri, language);
@@ -171,6 +175,7 @@ impl UriMap {
     }
 
     pub fn lookup_cached_decompiled(&self, raw_uri: &str) -> Option<String> {
+        let _io = self.io_lock.lock().unwrap();
         if let Some(uri) = self.forward.lock().unwrap().get(raw_uri).cloned() {
             return Some(uri);
         }
@@ -201,6 +206,57 @@ impl UriMap {
             }
         }
         None
+    }
+
+    /// Clear cached extracted/decompiled source files on disk and reset the forward cache.
+    /// Preserves `reverse` in-memory mappings so already-open cached library tabs retain
+    /// hover/nested-definition and `didClose` routing until closed.
+    pub fn clear_cache(&self) -> std::io::Result<usize> {
+        let _io = self.io_lock.lock().unwrap();
+        self.forward.lock().unwrap().clear();
+
+        let entries = match fs::read_dir(&self.cache_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+
+        let mut removed_sources = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            removed_sources += remove_cache_entry_best_effort(&path);
+        }
+        Ok(removed_sources)
+    }
+}
+
+fn remove_cache_entry_best_effort(path: &Path) -> usize {
+    if path.is_dir() {
+        let mut removed = 0usize;
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                removed += remove_cache_entry_best_effort(&entry.path());
+            }
+        }
+        let _ = fs::remove_dir(path);
+        return removed;
+    }
+
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+
+    if fs::remove_file(path).is_ok() {
+        let is_sidecar = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".uri"));
+        usize::from(!is_sidecar)
+    } else {
+        0
     }
 }
 
@@ -586,6 +642,53 @@ mod tests {
         // Missing sidecar must also return None cleanly
         fs::remove_file(sidecar_path(&extracted)).unwrap();
         assert_eq!(UriMap::new(cache).lookup_cached_decompiled(kt_uri), None);
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn clears_readonly_cache_counts_sources_only_and_preserves_reverse() {
+        let root = env::temp_dir().join(format!("kotlin-lsp-clear-{}", std::process::id()));
+        cleanup_dir(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("kotlin-lsp-sources");
+        let map = UriMap::new(cache.clone());
+
+        // Missing cache directory returns Ok(0)
+        assert_eq!(map.clear_cache().unwrap(), 0);
+
+        let zip_path = make_test_zip(&root, "lib-sources.jar", "pkg/Foo.kt", "class Foo");
+        let jar_uri = format!(
+            "jar://{}!/pkg/Foo.kt",
+            path_to_file_uri(&zip_path).trim_start_matches("file://")
+        );
+        let extracted_uri = map
+            .extract_and_register(&jar_uri, &zip_path.to_string_lossy(), "pkg/Foo.kt")
+            .unwrap();
+        let decompiled_raw = "jrt:///opt/jdk!/java.base/java/lang/String.class";
+        let decompiled_uri = map
+            .register_decompiled(decompiled_raw, "class String {}", Some("java"))
+            .unwrap();
+
+        // 2 source files + 2 .uri sidecars on disk -> clear_cache counts only the 2 source files
+        assert_eq!(map.clear_cache().unwrap(), 2);
+        assert!(!file_uri_to_path(&extracted_uri).unwrap().exists());
+        assert!(!sidecar_path(&file_uri_to_path(&extracted_uri).unwrap()).exists());
+        assert!(!file_uri_to_path(&decompiled_uri).unwrap().exists());
+        assert!(!sidecar_path(&file_uri_to_path(&decompiled_uri).unwrap()).exists());
+
+        // Forward cache cleared (decompiled lookup misses)
+        assert_eq!(map.lookup_cached_decompiled(decompiled_raw), None);
+
+        // Reverse cache preserved so already-open tabs keep working until closed
+        assert_eq!(
+            map.lookup_original_uri(&extracted_uri).as_deref(),
+            Some(jar_uri.as_str())
+        );
+        assert_eq!(
+            map.lookup_original_uri(&decompiled_uri).as_deref(),
+            Some(decompiled_raw)
+        );
 
         cleanup_dir(&root);
     }
