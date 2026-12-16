@@ -512,12 +512,15 @@ pub fn rewrite_dap_server_message_full(
 ) -> (Option<Value>, bool) {
     let maybe_test_attach =
         test_launch_seq.is_some() && contains_subslice(raw, b"\"attach\"");
+    let maybe_stack_or_neg = contains_subslice(raw, b"\"stackTrace\"")
+        || contains_subslice(raw, b":-")
+        || contains_subslice(raw, b": -");
     let maybe_uri = contains_subslice_ignore_ascii_case(raw, b"file://")
         || contains_subslice_ignore_ascii_case(raw, b"jar:")
         || contains_subslice_ignore_ascii_case(raw, b"jrt:")
         || contains_subslice_ignore_ascii_case(raw, b".jar!/")
         || contains_subslice_ignore_ascii_case(raw, b".zip!/");
-    if !maybe_uri && !maybe_test_attach {
+    if !maybe_uri && !maybe_test_attach && !maybe_stack_or_neg {
         return (None, false);
     }
 
@@ -554,15 +557,19 @@ pub fn rewrite_dap_server_message_full(
                     let mut decompile_budget = MAX_DAP_DECOMPILES_PER_STACK;
                     let mut attempted: HashMap<String, Option<String>> = HashMap::new();
                     for frame in frames {
-                        if let Some(source) = frame.get_mut("source").and_then(Value::as_object_mut)
-                        {
-                            rewritten |= rewrite_dap_source_object_with_decompiler(
-                                source,
-                                uri_map,
-                                decompiler,
-                                &mut decompile_budget,
-                                &mut attempted,
-                            );
+                        if let Some(frame_obj) = frame.as_object_mut() {
+                            rewritten |= sanitize_dap_stack_frame(frame_obj);
+                            if let Some(source) =
+                                frame_obj.get_mut("source").and_then(Value::as_object_mut)
+                            {
+                                rewritten |= rewrite_dap_source_object_with_decompiler(
+                                    source,
+                                    uri_map,
+                                    decompiler,
+                                    &mut decompile_budget,
+                                    &mut attempted,
+                                );
+                            }
                         }
                     }
                 }
@@ -573,9 +580,24 @@ pub fn rewrite_dap_server_message_full(
                     .and_then(Value::as_array_mut)
                 {
                     for scope in scopes {
-                        if let Some(source) = scope.get_mut("source").and_then(Value::as_object_mut)
-                        {
-                            rewritten |= rewrite_dap_source_object(source, uri_map);
+                        if let Some(scope_obj) = scope.as_object_mut() {
+                            rewritten |= clamp_negative_u64_fields(
+                                scope_obj,
+                                &[
+                                    "variablesReference",
+                                    "namedVariables",
+                                    "indexedVariables",
+                                    "line",
+                                    "column",
+                                    "endLine",
+                                    "endColumn",
+                                ],
+                            );
+                            if let Some(source) =
+                                scope_obj.get_mut("source").and_then(Value::as_object_mut)
+                            {
+                                rewritten |= rewrite_dap_source_object(source, uri_map);
+                            }
                         }
                     }
                 }
@@ -586,8 +608,16 @@ pub fn rewrite_dap_server_message_full(
                     .and_then(Value::as_array_mut)
                 {
                     for bp in bps {
-                        if let Some(source) = bp.get_mut("source").and_then(Value::as_object_mut) {
-                            rewritten |= rewrite_dap_source_object(source, uri_map);
+                        if let Some(bp_obj) = bp.as_object_mut() {
+                            rewritten |= clamp_negative_u64_fields(
+                                bp_obj,
+                                &["id", "line", "column", "endLine", "endColumn"],
+                            );
+                            if let Some(source) =
+                                bp_obj.get_mut("source").and_then(Value::as_object_mut)
+                            {
+                                rewritten |= rewrite_dap_source_object(source, uri_map);
+                            }
                         }
                     }
                 }
@@ -612,17 +642,29 @@ pub fn rewrite_dap_server_message_full(
         },
         "event" => match msg.get("event").and_then(Value::as_str) {
             Some("breakpoint") => {
-                if let Some(source) = msg
-                    .pointer_mut("/body/breakpoint/source")
+                if let Some(bp_obj) = msg
+                    .pointer_mut("/body/breakpoint")
                     .and_then(Value::as_object_mut)
                 {
-                    rewritten |= rewrite_dap_source_object(source, uri_map);
+                    rewritten |= clamp_negative_u64_fields(
+                        bp_obj,
+                        &["id", "line", "column", "endLine", "endColumn"],
+                    );
+                    if let Some(source) = bp_obj.get_mut("source").and_then(Value::as_object_mut) {
+                        rewritten |= rewrite_dap_source_object(source, uri_map);
+                    }
                 }
             }
             Some("output" | "loadedSource") => {
-                if let Some(source) = msg.pointer_mut("/body/source").and_then(Value::as_object_mut)
-                {
-                    rewritten |= rewrite_dap_source_object(source, uri_map);
+                if let Some(body_obj) = msg.get_mut("body").and_then(Value::as_object_mut) {
+                    rewritten |= clamp_negative_u64_fields(
+                        body_obj,
+                        &["line", "column", "variablesReference"],
+                    );
+                    if let Some(source) = body_obj.get_mut("source").and_then(Value::as_object_mut)
+                    {
+                        rewritten |= rewrite_dap_source_object(source, uri_map);
+                    }
                 }
             }
             _ => {}
@@ -635,6 +677,39 @@ pub fn rewrite_dap_server_message_full(
 
 fn file_uri_to_local_path(raw: &str) -> Option<String> {
     file_uri_to_path(raw).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// IntelliJ's `DapStackFramesManagerKt.captionEntry` negates stack frame IDs (`-id`, e.g. `-1`)
+/// for async/coroutine stack caption frames (`presentationHint: "label"`), which causes Zed's
+/// Rust DAP client (`id: u64`) to fail deserialization with `invalid value: integer -1, expected u64`.
+/// Remap negative frame IDs into a non-colliding positive `i32`/`u64` range and clamp negative
+/// line/column values to `0`.
+fn sanitize_dap_stack_frame(frame: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    if let Some(id) = frame.get("id").and_then(Value::as_i64) {
+        if id < 0 {
+            let remapped = 1_000_000_000u64
+                .saturating_add(id.unsigned_abs())
+                .min(i32::MAX as u64);
+            frame.insert("id".to_string(), json!(remapped));
+            changed = true;
+        }
+    }
+    changed |= clamp_negative_u64_fields(frame, &["line", "column", "endLine", "endColumn"]);
+    changed
+}
+
+fn clamp_negative_u64_fields(obj: &mut serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    let mut changed = false;
+    for &key in keys {
+        if let Some(v) = obj.get(key).and_then(Value::as_i64) {
+            if v < 0 {
+                obj.insert(key.to_string(), json!(0u64));
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn rewrite_dap_source_object(
@@ -1930,6 +2005,47 @@ mod tests {
             }
         }));
         assert!(rewrite_dap_server_message(vars_raw.as_bytes(), &map).is_none());
+
+        // stackTrace with IntelliJ async/coroutine caption frame (id = -1) and negative line
+        // must be sanitized to valid u64 values even when there are no archive/file URIs.
+        let caption_st = encode_lsp(&json!({
+            "seq": 14,
+            "request_seq": 5,
+            "type": "response",
+            "success": true,
+            "command": "stackTrace",
+            "body": {
+                "stackFrames": [
+                    {
+                        "id": 1,
+                        "name": "myTest",
+                        "line": 10,
+                        "column": 1
+                    },
+                    {
+                        "id": -1,
+                        "name": "Async stack trace",
+                        "line": 0,
+                        "column": 0,
+                        "presentationHint": "label"
+                    },
+                    {
+                        "id": -2,
+                        "name": "Synthetic",
+                        "line": -1,
+                        "column": -1,
+                        "presentationHint": "label"
+                    }
+                ]
+            }
+        }));
+        let sanitized = rewrite_dap_server_message(caption_st.as_bytes(), &map).unwrap();
+        let frames = sanitized["body"]["stackFrames"].as_array().unwrap();
+        assert_eq!(frames[0]["id"], 1);
+        assert_eq!(frames[1]["id"], 1_000_000_001u64);
+        assert_eq!(frames[2]["id"], 1_000_000_002u64);
+        assert_eq!(frames[2]["line"], 0);
+        assert_eq!(frames[2]["column"], 0);
 
         cleanup_dir(&root);
     }
