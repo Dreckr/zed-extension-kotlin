@@ -18,6 +18,7 @@ mod commands;
 mod dap_relay;
 mod decompile;
 mod lsp;
+mod monorepo;
 mod output;
 mod pending;
 mod platform;

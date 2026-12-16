@@ -325,7 +325,7 @@ fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
     hash
 }
 
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     let raw = if let Ok(canon) = fs::canonicalize(path) {
         canon
     } else {
