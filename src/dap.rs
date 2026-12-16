@@ -1,5 +1,4 @@
 use zed_extension_api::{
-    self as zed,
     serde_json::{self, json, Map, Value},
     DebugConfig, DebugRequest, DebugScenario, StartDebuggingRequestArgumentsRequest, TaskTemplate,
 };
@@ -483,7 +482,7 @@ pub fn create_locator_scenario(
 mod tests {
     use super::*;
     use serde_json::json;
-    use zed::{AttachRequest, DebugRequest, LaunchRequest};
+    use zed_extension_api::{AttachRequest, DebugRequest, LaunchRequest};
 
     #[test]
     fn bridge_file_relative_path_normalizes_separators_trailing_slashes_and_windows_drives() {

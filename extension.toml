@@ -17,3 +17,7 @@ language = "Kotlin"
 [grammars.kotlin]
 repository = "https://github.com/fwcd/tree-sitter-kotlin"
 commit = "1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1"
+
+[debug_adapters.Kotlin]
+
+[debug_locators.kotlin]

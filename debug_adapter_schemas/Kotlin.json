@@ -1,0 +1,127 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "Launch",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": ["launch"],
+          "description": "Launch a Kotlin/JVM application via IntelliJ Kotlin LSP."
+        },
+        "mainClass": {
+          "type": "string",
+          "description": "Fully qualified main class name (e.g. com.example.MainKt). Derived automatically when 'file' is provided."
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the Kotlin source file containing main() (e.g. $ZED_FILE)."
+        },
+        "moduleName": {
+          "type": "string",
+          "description": "Optional IntelliJ/Gradle/Maven module name to resolve classpath and JDK."
+        },
+        "args": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "Program arguments passed to main(args)."
+        },
+        "vmArgs": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "JVM arguments (e.g. -Xmx2g -Denv=dev)."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for the launched JVM process."
+        },
+        "env": {
+          "type": "object",
+          "description": "Environment variables for the launched JVM process.",
+          "additionalProperties": { "type": "string" }
+        },
+        "classPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Explicit JVM classpath entries."
+        },
+        "modulePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Explicit JVM module path entries."
+        },
+        "additionalClassPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra classpath entries appended to the resolved module classpath."
+        },
+        "javaExec": {
+          "type": "string",
+          "description": "Path to a specific java executable."
+        },
+        "tool": {
+          "type": "string",
+          "description": "Optional build tool identifier (e.g. gradle, maven)."
+        },
+        "projectPath": {
+          "type": "string",
+          "description": "Optional project root path."
+        },
+        "sourceSet": {
+          "type": "string",
+          "description": "Optional source set name (e.g. main, test)."
+        },
+        "toolArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Additional build tool arguments."
+        },
+        "console": {
+          "type": "string",
+          "enum": ["internalConsole", "integratedTerminal", "externalTerminal"],
+          "description": "Console used to run the debuggee."
+        },
+        "noDebug": {
+          "type": "boolean",
+          "description": "Run without attaching the debugger."
+        }
+      },
+      "required": ["request"]
+    },
+    {
+      "title": "Attach",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": ["attach"],
+          "description": "Attach to a running JVM with JDWP enabled (e.g. ./gradlew test --debug-jvm)."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "JDWP debug port on the target JVM (default Gradle/Maven port is 5005)."
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Host name or IP address of the target JVM (defaults to 127.0.0.1)."
+        },
+        "moduleName": {
+          "type": "string",
+          "description": "Optional module name for source/symbol resolution."
+        },
+        "classPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional classpath entries for symbol resolution."
+        }
+      },
+      "required": ["request", "port"]
+    }
+  ]
+}
