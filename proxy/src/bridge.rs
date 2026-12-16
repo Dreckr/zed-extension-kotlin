@@ -30,6 +30,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const START_DEBUG_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(10);
 
 struct BridgeContext {
     token: String,
@@ -67,6 +69,7 @@ impl BridgeServer {
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
         let token = generate_token();
 
         write_bridge_file_atomic(&bridge_file, port, &token, std::process::id())?;
@@ -83,21 +86,33 @@ impl BridgeServer {
 
         let accept_thread = thread::Builder::new()
             .name("kotlin-lsp-http-bridge".to_string())
-            .spawn(move || {
-                for stream_res in listener.incoming() {
-                    if ctx.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(stream) = stream_res else {
+            .spawn(move || loop {
+                if ctx.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
                         if ctx.shutdown.load(Ordering::Acquire) {
                             break;
                         }
-                        continue;
-                    };
-                    let conn_ctx = Arc::clone(&ctx);
-                    let _ = thread::Builder::new()
-                        .name("kotlin-lsp-http-conn".to_string())
-                        .spawn(move || handle_connection(stream, &conn_ctx));
+                        // Accepted sockets on macOS/BSD inherit O_NONBLOCK from a non-blocking listener.
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let conn_ctx = Arc::clone(&ctx);
+                        let _ = thread::Builder::new()
+                            .name("kotlin-lsp-http-conn".to_string())
+                            .spawn(move || handle_connection(stream, &conn_ctx));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => {
+                        if ctx.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                    }
                 }
             })?;
 
@@ -119,12 +134,24 @@ impl BridgeServer {
     }
 
     pub fn shutdown(mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
         remove_bridge_file_if_owned(&self.bridge_file, std::process::id());
+    }
+}
+
+impl Drop for BridgeServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -186,22 +213,22 @@ fn write_bridge_file_atomic(path: &Path, port: u16, token: &str, pid: u32) -> io
     tmp_name.push(format!(".tmp.{pid}"));
     let tmp_path = PathBuf::from(tmp_name);
 
+    let _ = fs::remove_file(&tmp_path);
+
     let write_res: io::Result<()> = (|| {
         #[cfg(unix)]
         let mut file = {
             use std::os::unix::fs::OpenOptionsExt;
             fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)?
         };
         #[cfg(not(unix))]
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp_path)?;
 
         file.write_all(payload.as_bytes())?;
@@ -259,6 +286,7 @@ fn send_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn handle_connection(mut stream: TcpStream, ctx: &BridgeContext) {
@@ -269,6 +297,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &BridgeContext) {
     let mut tmp = [0u8; 2048];
     let header_end = loop {
         if let Some(pos) = find_header_end(&buf) {
+            if pos + 4 > MAX_HEADER_BYTES {
+                send_json_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({"error": "HTTP headers exceed limit"}),
+                );
+                return;
+            }
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
@@ -312,9 +349,19 @@ fn handle_connection(mut stream: TcpStream, ctx: &BridgeContext) {
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut headers = HashMap::new();
+    let mut conflicting_content_length = false;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
+            let key = name.trim().to_ascii_lowercase();
+            let value = val.trim().to_string();
+            if key == "content-length" {
+                if let Some(prev) = headers.get(&key) {
+                    if prev != &value {
+                        conflicting_content_length = true;
+                    }
+                }
+            }
+            headers.insert(key, value);
         }
     }
 
@@ -355,13 +402,23 @@ fn handle_connection(mut stream: TcpStream, ctx: &BridgeContext) {
 
     if headers
         .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
     {
         send_json_response(
             &mut stream,
             400,
             "Bad Request",
-            &json!({"error": "Chunked Transfer-Encoding is not supported"}),
+            &json!({"error": "Unsupported Transfer-Encoding header"}),
+        );
+        return;
+    }
+
+    if conflicting_content_length {
+        send_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({"error": "Conflicting Content-Length headers"}),
         );
         return;
     }
@@ -419,6 +476,18 @@ fn handle_connection(mut stream: TcpStream, ctx: &BridgeContext) {
                 return;
             }
             Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                send_json_response(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    &json!({"error": "Timed out reading HTTP request body"}),
+                );
+                return;
+            }
             Err(_) => return,
         }
     }
@@ -453,20 +522,29 @@ fn handle_execute_command(stream: &mut TcpStream, body: &[u8], ctx: &BridgeConte
         );
         return;
     };
-    let arguments = parsed
-        .get("arguments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let arguments = match parsed.get("arguments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            send_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"error": "Field 'arguments' must be an array"}),
+            );
+            return;
+        }
+    };
 
-    match send_lsp_execute_command(ctx, command, arguments) {
+    match send_lsp_execute_command(ctx, command, arguments, ctx.rpc_timeout) {
         Ok(result) => send_json_response(stream, 200, "OK", &json!({"result": result})),
         Err(err) => send_json_response(stream, 502, "Bad Gateway", &json!({"error": err})),
     }
 }
 
 fn handle_start_debug_session(stream: &mut TcpStream, ctx: &BridgeContext) {
-    let result = match send_lsp_execute_command(ctx, "start_debug_server", Vec::new()) {
+    let timeout = START_DEBUG_RPC_TIMEOUT.min(ctx.rpc_timeout);
+    let result = match send_lsp_execute_command(ctx, "start_debug_server", Vec::new(), timeout) {
         Ok(r) => r,
         Err(err) => {
             send_json_response(stream, 502, "Bad Gateway", &json!({"error": err}));
@@ -514,6 +592,7 @@ fn send_lsp_execute_command(
     ctx: &BridgeContext,
     command: &str,
     arguments: Vec<Value>,
+    timeout: Duration,
 ) -> Result<Value, String> {
     let (proxy_id, rx) = ctx.pending.register();
     if ctx.shutdown.load(Ordering::Acquire) {
@@ -536,7 +615,7 @@ fn send_lsp_execute_command(
         return Err(format!("Failed to forward command to kotlin-lsp: {err}"));
     }
 
-    match rx.recv_timeout(ctx.rpc_timeout) {
+    match rx.recv_timeout(timeout) {
         Ok(resp) => {
             if let Some(err) = resp.get("error") {
                 let msg = err
@@ -606,9 +685,17 @@ mod tests {
     fn raw_http(port: u16, req: &str) -> (u16, String, Value) {
         let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        sock.write_all(req.as_bytes()).unwrap();
+        let _ = sock.write_all(req.as_bytes());
         let mut raw = Vec::new();
-        sock.read_to_end(&mut raw).unwrap();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset && !raw.is_empty() => break,
+                Err(e) => panic!("raw_http read failed: {e}"),
+            }
+        }
         let text = String::from_utf8(raw).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         let status: u16 = head
@@ -856,7 +943,7 @@ mod tests {
         server1.shutdown();
         assert!(!bridge_file.exists());
 
-        let server2 = BridgeServer::start(bridge_file.clone(), stdin, pending, uri_map).unwrap();
+        let server2 = BridgeServer::start(bridge_file.clone(), stdin.clone(), pending.clone(), uri_map.clone()).unwrap();
         std::fs::write(
             &bridge_file,
             r#"{"port":9999,"token":"newer","pid":99999999}"#,
@@ -865,6 +952,180 @@ mod tests {
         server2.shutdown();
         assert!(bridge_file.exists());
 
+        // Drop cleans up bridge file automatically without calling shutdown()
+        {
+            let _server3 = BridgeServer::start(bridge_file.clone(), stdin, pending, uri_map).unwrap();
+            assert!(bridge_file.exists());
+        }
+        assert!(!bridge_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_header_body_limits_validation_and_lsp_error_timeout_disconnect() {
+        let dir = std::env::temp_dir().join(format!("kotlin-bridge-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bridge_file = dir.join("bridge.json");
+
+        let (tx, rx) = mpsc::channel();
+        let stdin: SharedStdin = Arc::new(Mutex::new(Some(Box::new(CaptureWriter { tx }))));
+        let pending = Arc::new(PendingResponses::new());
+        let uri_map = UriMap::new(dir.join("kotlin-lsp-sources"));
+        let server = BridgeServer::start_with_timeout(
+            bridge_file,
+            Arc::clone(&stdin),
+            Arc::clone(&pending),
+            uri_map,
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        let port = server.port();
+        let token = server.token().to_string();
+
+        // 431 oversized headers
+        let huge_hdr = "X-Pad: ".to_string() + &"a".repeat(MAX_HEADER_BYTES + 64);
+        let (s, _, b) = raw_http(
+            port,
+            &format!("POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\n{huge_hdr}\r\n\r\n"),
+        );
+        assert_eq!(s, 431);
+        assert!(b.get("error").is_some());
+
+        // 413 oversized Content-Length
+        let (s, _, b) = raw_http(
+            port,
+            &format!(
+                "POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY_BYTES + 1
+            ),
+        );
+        assert_eq!(s, 413);
+        assert!(b.get("error").is_some());
+
+        // 400 invalid Content-Length
+        let (s, _, _) = raw_http(
+            port,
+            &format!("POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: abc\r\n\r\n"),
+        );
+        assert_eq!(s, 400);
+
+        // 400 conflicting duplicate Content-Length
+        let (s, _, _) = raw_http(
+            port,
+            &format!("POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}"),
+        );
+        assert_eq!(s, 400);
+
+        // 400 non-identity Transfer-Encoding
+        let (s, _, _) = raw_http(
+            port,
+            &format!("POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert_eq!(s, 400);
+
+        // 400 missing 'command'
+        let (s, _, _) = raw_http(
+            port,
+            &format!("POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert_eq!(s, 400);
+
+        // 400 non-array 'arguments'
+        let bad_args = r#"{"command":"x","arguments":"not-an-array"}"#;
+        let (s, _, b) = raw_http(
+            port,
+            &format!(
+                "POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{bad_args}",
+                bad_args.len()
+            ),
+        );
+        assert_eq!(s, 400);
+        assert!(b["error"].as_str().unwrap().contains("array"));
+
+        // 400 truncated body (client shuts down write half early)
+        {
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!(
+                "POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 50\r\n\r\n{{\"command\":\"x\""
+            );
+            sock.write_all(req.as_bytes()).unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8(raw).unwrap();
+            assert!(text.starts_with("HTTP/1.1 400 "));
+        }
+
+        // 502 on LSP JSON-RPC error
+        let pending_err = Arc::clone(&pending);
+        let body_ok = r#"{"command":"intellij.build"}"#;
+        let req_ok = format!(
+            "POST /execute-command HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body_ok}",
+            body_ok.len()
+        );
+        let err_thread = thread::spawn(move || {
+            let chunk = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let msgs = read_all_lsp(&chunk);
+            let id = msgs[0]["id"].as_str().unwrap().to_string();
+            pending_err.complete(
+                &id,
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
+            );
+            // Next call: let it time out and verify $/cancelRequest is emitted
+            let req_chunk = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let req_msgs = read_all_lsp(&req_chunk);
+            let timeout_id = req_msgs[0]["id"].as_str().unwrap().to_string();
+            let cancel_chunk = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let cancel_msgs = read_all_lsp(&cancel_chunk);
+            assert_eq!(cancel_msgs[0]["method"], "$/cancelRequest");
+            assert_eq!(cancel_msgs[0]["params"]["id"], timeout_id);
+            // Third call: start_debug_server returns {"port": 44444}
+            let dbg_chunk1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let dbg_id1 = read_all_lsp(&dbg_chunk1)[0]["id"].as_str().unwrap().to_string();
+            pending_err.complete(
+                &dbg_id1,
+                json!({"jsonrpc": "2.0", "id": dbg_id1, "result": {"port": 44444}}),
+            );
+            // Fourth call: start_debug_server returns invalid port 0 -> 502
+            let dbg_chunk2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let dbg_id2 = read_all_lsp(&dbg_chunk2)[0]["id"].as_str().unwrap().to_string();
+            pending_err.complete(
+                &dbg_id2,
+                json!({"jsonrpc": "2.0", "id": dbg_id2, "result": 0}),
+            );
+            // Fifth call: clear simulates LSP disconnect -> 502
+            let disc_chunk = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let _ = read_all_lsp(&disc_chunk);
+            pending_err.clear();
+        });
+
+        let (s, _, b) = raw_http(port, &req_ok);
+        assert_eq!(s, 502);
+        assert_eq!(b["error"], "boom");
+
+        let (s, _, b) = raw_http(port, &req_ok);
+        assert_eq!(s, 502);
+        assert!(b["error"].as_str().unwrap().contains("timed out"));
+
+        let dbg_req = format!(
+            "POST /start-debug-session HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let (s, _, b) = raw_http(port, &dbg_req);
+        assert_eq!(s, 200);
+        assert!(b["port"].as_u64().unwrap() > 0);
+
+        let (s, _, b) = raw_http(port, &dbg_req);
+        assert_eq!(s, 502);
+        assert!(b.get("error").is_some());
+
+        let (s, _, b) = raw_http(port, &req_ok);
+        assert_eq!(s, 502);
+        assert!(b["error"].as_str().unwrap().contains("closed"));
+
+        err_thread.join().unwrap();
+        server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

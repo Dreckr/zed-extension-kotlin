@@ -340,6 +340,10 @@ fn compose_proxy_command_args(resolved_binary: String, server_args: Vec<String>)
 
 fn resolve_bridge_file_env_arg(worktree_root: &str, current_dir: Option<&Path>) -> Option<String> {
     let dir = current_dir?;
+    let base = sanitize_wasi_windows_dir(dir);
+    if !is_absolute_path_any_os(&base) {
+        return None;
+    }
     let rel = dap::bridge_file_relative_path(worktree_root);
     let resolved = resolve_lsp_binary_arg(&rel, Some(dir));
     is_absolute_path_any_os(&resolved).then_some(resolved)
@@ -401,8 +405,12 @@ mod tests {
         assert!(resolved.starts_with("/ext/work/kotlin/proxy-bridge/bridge-"));
         assert!(resolved.ends_with(".json"));
 
-        // Missing or relative current_dir must return None (never leak into user workspace)
+        // Missing, empty, or relative current_dir must return None (never leak into user workspace)
         assert_eq!(resolve_bridge_file_env_arg("/Users/dev/proj", None), None);
+        assert_eq!(
+            resolve_bridge_file_env_arg("/Users/dev/proj", Some(Path::new(""))),
+            None
+        );
         assert_eq!(
             resolve_bridge_file_env_arg("/Users/dev/proj", Some(Path::new("relative/dir"))),
             None

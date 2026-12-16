@@ -171,4 +171,4 @@ Open any Kotlin file in your workspace so `kotlin-lsp` is active, then configure
 ```
 
 - **Launch:** Provide `file` (e.g. `$ZED_FILE`; top-level `mainClass` is derived automatically from `package` and `@file:JvmName`) and/or an explicit `mainClass` (for example `com.example.App` when using `companion object { @JvmStatic fun main }`).
-- **Attach (JUnit 5, Kotest, Gradle, Maven, remote JVMs):** Start any JVM or test run with JDWP enabled — for example `./gradlew test --debug-jvm --tests com.example.MySpec` or `./mvnw test -Dmaven.surefire.debug -Dtest=MySpec` — and attach on port `5005`.
+- **Attach (JUnit 5, Kotest, Gradle, Maven, remote JVMs):** Start any JVM or test run with JDWP enabled — for example `./gradlew test --debug-jvm --tests com.example.MySpec` or `./mvnw test -Dmaven.surefire.debug -Dtest=MySpec` — and attach on port `5005`. IntelliJ Kotlin LSP attaches to `127.0.0.1:<port>`, so for remote JVMs forward the JDWP port locally (e.g. `ssh -L 5005:127.0.0.1:5005 user@host`).

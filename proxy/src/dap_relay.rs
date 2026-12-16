@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{
     io::{self, BufReader},
     net::{Shutdown, TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -98,22 +98,38 @@ fn run_one_shot_relay(
         .name("kotlin-lsp-dap-c2s".to_string())
         .spawn(move || {
             let mut reader = LspReader::new(BufReader::new(client_read));
-            while let Ok(Some(raw)) = reader.read_message() {
-                let res = match rewrite_dap_client_message(&raw, &uri_map_c2s) {
-                    Some(msg) => {
-                        let encoded = encode_lsp(&msg);
-                        write_raw(&mut server_write, encoded.as_bytes())
+            let mut clean_eof = false;
+            loop {
+                match reader.read_message() {
+                    Ok(Some(raw)) => {
+                        let res = match rewrite_dap_client_message(&raw, &uri_map_c2s) {
+                            Some(msg) => {
+                                let encoded = encode_lsp(&msg);
+                                write_raw(&mut server_write, encoded.as_bytes())
+                            }
+                            None => write_raw(&mut server_write, &raw),
+                        };
+                        if res.is_err() {
+                            break;
+                        }
                     }
-                    None => write_raw(&mut server_write, &raw),
-                };
-                if res.is_err() {
-                    break;
+                    Ok(None) => {
+                        clean_eof = true;
+                        break;
+                    }
+                    Err(_) => break,
                 }
             }
-            if let Some(s) = server_for_c2s_shutdown {
-                let _ = s.shutdown(Shutdown::Both);
+            if clean_eof {
+                if let Some(s) = server_for_c2s_shutdown {
+                    let _ = s.shutdown(Shutdown::Write);
+                }
+            } else {
+                if let Some(s) = server_for_c2s_shutdown {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+                let _ = client.shutdown(Shutdown::Both);
             }
-            let _ = client.shutdown(Shutdown::Both);
         });
 
     let s2c = thread::Builder::new()
@@ -148,8 +164,9 @@ fn run_one_shot_relay(
 
 pub fn rewrite_dap_client_message(raw: &[u8], uri_map: &UriMap) -> Option<Value> {
     let maybe_init = contains_subslice(raw, b"\"initialize\"");
+    let maybe_launch = contains_subslice(raw, b"\"launch\"");
     let maybe_cached = contains_subslice(raw, uri_map.cache_marker().as_bytes());
-    if !maybe_init && !maybe_cached {
+    if !maybe_init && !maybe_launch && !maybe_cached {
         return None;
     }
 
@@ -170,12 +187,47 @@ pub fn rewrite_dap_client_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
             );
             Some(msg)
         }
+        Some("launch") => {
+            let args = msg.get_mut("arguments").and_then(Value::as_object_mut)?;
+            let has_main_class = args
+                .get("mainClass")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_main_class {
+                return None;
+            }
+            let file = args
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('$'))?
+                .to_string();
+            let disk_path = if Path::new(&file).is_absolute() {
+                PathBuf::from(&file)
+            } else if let Some(cwd) = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Path::new(cwd).join(&file)
+            } else {
+                PathBuf::from(&file)
+            };
+            let source = std::fs::read_to_string(&disk_path).ok()?;
+            let main_class = derive_kotlin_main_class(&file, &source)?;
+            args.insert("mainClass".to_string(), Value::String(main_class));
+            Some(msg)
+        }
         Some("setBreakpoints") => {
             let source = msg
                 .pointer_mut("/arguments/source")
                 .and_then(Value::as_object_mut)?;
             let path = source.get("path").and_then(Value::as_str)?;
-            let file_uri = if path.starts_with("file://") {
+            let file_uri = if path
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+            {
                 path.to_string()
             } else {
                 path_to_file_uri(Path::new(path))
@@ -192,10 +244,10 @@ pub fn rewrite_dap_server_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
     if !contains_subslice(raw, b"\"stackTrace\"") {
         return None;
     }
-    let maybe_archive = contains_subslice(raw, b"jar:")
-        || contains_subslice(raw, b"jrt:")
-        || contains_subslice(raw, b".jar!/")
-        || contains_subslice(raw, b".zip!/");
+    let maybe_archive = contains_subslice_ignore_ascii_case(raw, b"jar:")
+        || contains_subslice_ignore_ascii_case(raw, b"jrt:")
+        || contains_subslice_ignore_ascii_case(raw, b".jar!/")
+        || contains_subslice_ignore_ascii_case(raw, b".zip!/");
     if !maybe_archive {
         return None;
     }
@@ -232,6 +284,426 @@ pub fn rewrite_dap_server_message(raw: &[u8], uri_map: &UriMap) -> Option<Value>
     }
 
     rewritten.then_some(msg)
+}
+
+fn contains_subslice_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn strip_kotlin_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_raw_string = false;
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                if block_depth == 0 {
+                    out.push(' ');
+                }
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_raw_string {
+            if i + 2 < bytes.len()
+                && bytes[i] == b'"'
+                && bytes[i + 1] == b'"'
+                && bytes[i + 2] == b'"'
+            {
+                // Trailing extra quotes belong to the raw string body until the final """
+                if i + 3 < bytes.len() && bytes[i + 3] == b'"' {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    out.push_str("\"\"\"");
+                    in_raw_string = false;
+                    i += 3;
+                }
+            } else {
+                let ch = source[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if in_string {
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_char {
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+        } else if i + 2 < bytes.len()
+            && bytes[i] == b'"'
+            && bytes[i + 1] == b'"'
+            && bytes[i + 2] == b'"'
+        {
+            in_raw_string = true;
+            out.push_str("\"\"\"");
+            i += 3;
+        } else {
+            let ch = source[i..].chars().next().unwrap();
+            if ch == '"' {
+                in_string = true;
+            } else if ch == '\'' {
+                in_char = true;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_top_level_decl_start(trimmed: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "import",
+        "fun",
+        "class",
+        "interface",
+        "object",
+        "enum",
+        "sealed",
+        "data",
+        "value",
+        "typealias",
+        "val",
+        "var",
+        "abstract",
+        "open",
+        "internal",
+        "private",
+        "public",
+        "protected",
+        "inline",
+        "expect",
+        "actual",
+        "suspend",
+        "const",
+        "external",
+        "annotation",
+    ];
+    KEYWORDS.iter().any(|kw| {
+        trimmed.strip_prefix(kw).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| c.is_whitespace() || c == '<' || c == '(')
+        })
+    })
+}
+
+fn update_raw_string_state(line: &str, mut in_raw_string: bool) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_raw_string {
+            if i + 2 < bytes.len()
+                && bytes[i] == b'"'
+                && bytes[i + 1] == b'"'
+                && bytes[i + 2] == b'"'
+            {
+                if i + 3 < bytes.len() && bytes[i + 3] == b'"' {
+                    i += 1;
+                } else {
+                    in_raw_string = false;
+                    i += 3;
+                }
+            } else {
+                i += 1;
+            }
+        } else if in_string {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if i + 2 < bytes.len()
+            && bytes[i] == b'"'
+            && bytes[i + 1] == b'"'
+            && bytes[i + 2] == b'"'
+        {
+            in_raw_string = true;
+            i += 3;
+        } else if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    in_raw_string
+}
+
+fn extract_package_name(clean_source: &str) -> Option<String> {
+    let mut in_raw_string = false;
+    for line in clean_source.lines() {
+        if !in_raw_string {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("package ")
+                .or_else(|| trimmed.strip_prefix("package\t"))
+            {
+                let raw = rest
+                    .trim_start()
+                    .split([' ', '\t', ';', '\r'])
+                    .next()
+                    .unwrap_or("")
+                    .replace('`', "");
+                if !raw.is_empty() {
+                    return Some(raw);
+                }
+            } else if is_top_level_decl_start(trimmed) {
+                break;
+            }
+        }
+        in_raw_string = update_raw_string_state(line, in_raw_string);
+    }
+    None
+}
+
+fn parse_jvm_name_arg(after_ann: &str) -> Option<String> {
+    let after_open = after_ann.trim_start().strip_prefix('(')?.trim_start();
+    let after_named = if let Some(rest) = after_open.strip_prefix("name") {
+        let rest_ws = rest.trim_start();
+        if let Some(after_eq) = rest_ws.strip_prefix('=') {
+            after_eq.trim_start()
+        } else {
+            after_open
+        }
+    } else {
+        after_open
+    };
+    let after_quote = after_named.strip_prefix('"')?;
+    let end_quote = after_quote.find('"')?;
+    let name = after_quote[..end_quote].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn extract_jvm_name_from_bracket_list(list: &str) -> Option<String> {
+    let bytes = list.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        let prev_boundary = i == 0
+            || !list[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+        if prev_boundary {
+            let slice = &list[i..];
+            if let Some(after_ann) = slice
+                .strip_prefix("kotlin.jvm.JvmName")
+                .or_else(|| slice.strip_prefix("JvmName"))
+            {
+                if let Some(name) = parse_jvm_name_arg(after_ann) {
+                    return Some(name);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_bracket(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' => depth += 1,
+            b']' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_file_jvm_name(clean_source: &str) -> Option<String> {
+    let mut preamble_end = clean_source.len();
+    let mut offset = 0usize;
+    let mut in_raw_string = false;
+    for line in clean_source.split_inclusive('\n') {
+        if !in_raw_string {
+            let trimmed = line.trim();
+            if trimmed.starts_with("package ")
+                || trimmed.starts_with("package\t")
+                || is_top_level_decl_start(trimmed)
+            {
+                preamble_end = offset;
+                break;
+            }
+        }
+        in_raw_string = update_raw_string_state(line, in_raw_string);
+        offset += line.len();
+    }
+
+    let preamble = &clean_source[..preamble_end];
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = preamble[search_from..].find("@file:") {
+        let after_start = search_from + rel_idx + "@file:".len();
+        let after_file = preamble[after_start..].trim_start();
+        if let Some(inside_open) = after_file.strip_prefix('[') {
+            if let Some(end_bracket) = find_matching_bracket(inside_open) {
+                if let Some(name) = extract_jvm_name_from_bracket_list(&inside_open[..end_bracket])
+                {
+                    return Some(name);
+                }
+            }
+        } else if let Some(after_ann) = after_file
+            .strip_prefix("kotlin.jvm.JvmName")
+            .or_else(|| after_file.strip_prefix("JvmName"))
+        {
+            if let Some(name) = parse_jvm_name_arg(after_ann) {
+                return Some(name);
+            }
+        }
+        search_from = after_start;
+    }
+    None
+}
+
+fn kotlin_file_facade_name(file_path: &str) -> Option<String> {
+    let file_name = file_path.rsplit(['/', '\\']).next()?;
+    let stem = file_name
+        .strip_suffix(".kt")
+        .or_else(|| file_name.strip_suffix(".kts"))
+        .unwrap_or(file_name);
+    if stem.is_empty() {
+        return None;
+    }
+
+    let mut sanitized = String::with_capacity(stem.len() + 3);
+    let mut chars = stem.chars();
+    if let Some(first) = chars.next() {
+        if first.is_numeric() {
+            sanitized.push('_');
+            sanitized.push(first);
+        } else if first.is_alphabetic() || first == '_' || first == '$' {
+            for up in first.to_uppercase() {
+                sanitized.push(up);
+            }
+        } else {
+            sanitized.push('_');
+        }
+    }
+    for ch in chars {
+        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    sanitized.push_str("Kt");
+    Some(sanitized)
+}
+
+pub fn derive_kotlin_main_class(file_path: &str, source: &str) -> Option<String> {
+    let clean = strip_kotlin_comments(source);
+    let pkg = extract_package_name(&clean);
+    let class_name =
+        extract_file_jvm_name(&clean).or_else(|| kotlin_file_facade_name(file_path))?;
+    Some(match pkg {
+        Some(p) => format!("{p}.{class_name}"),
+        None => class_name,
+    })
 }
 
 #[cfg(test)]
@@ -456,10 +928,205 @@ mod tests {
 
         srv_handle.join().unwrap();
 
-        // Already-shutdown relay exits promptly
+        // Already-shutdown relay exits promptly and closes its listener
         shutdown.store(true, Ordering::Release);
-        let _ = spawn_one_shot_relay(server_port, map, shutdown, Duration::from_secs(5)).unwrap();
+        let dead_port =
+            spawn_one_shot_relay(server_port, map.clone(), shutdown, Duration::from_secs(5))
+                .unwrap();
+        thread::sleep(Duration::from_millis(120));
+        assert!(TcpStream::connect(("127.0.0.1", dead_port)).is_err());
 
+        // Short accept_timeout closes its listener when no client connects
+        let timeout_shutdown = Arc::new(AtomicBool::new(false));
+        let timed_out_port = spawn_one_shot_relay(
+            server_port,
+            map,
+            timeout_shutdown,
+            Duration::from_millis(60),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(180));
+        assert!(TcpStream::connect(("127.0.0.1", timed_out_port)).is_err());
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn rewrites_launch_missing_main_class_from_file_and_handles_edge_cases() {
+        let root = std::env::temp_dir().join(format!("kotlin-dap-launch-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        let kt_file = root.join("1app.kt");
+        std::fs::write(
+            &kt_file,
+            "@file:Suppress(\"unused\")\n@file:JvmName(\"CustomMain\")\npackage com.example\nval raw = \"\"\"\npackage fake.pkg\n\"\"\"\nfun main() {}\n",
+        )
+        .unwrap();
+
+        let launch_raw = encode_lsp(&json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {"file": kt_file.to_string_lossy(), "args": ["--hi"]}
+        }));
+        let rewritten = rewrite_dap_client_message(launch_raw.as_bytes(), &map).unwrap();
+        assert_eq!(rewritten["arguments"]["mainClass"], "com.example.CustomMain");
+        assert_eq!(rewritten["arguments"]["args"], json!(["--hi"]));
+
+        // Relative file resolved against cwd
+        let plain_file = root.join("1plain.kt");
+        std::fs::write(&plain_file, "fun main() {}\n").unwrap();
+        let rel_launch = encode_lsp(&json!({
+            "seq": 3,
+            "type": "request",
+            "command": "launch",
+            "arguments": {"file": "1plain.kt", "cwd": root.to_string_lossy()}
+        }));
+        let rel_rewritten = rewrite_dap_client_message(rel_launch.as_bytes(), &map).unwrap();
+        assert_eq!(rel_rewritten["arguments"]["mainClass"], "_1plainKt");
+
+        // Explicit mainClass stays untouched (returns None)
+        let explicit_launch = encode_lsp(&json!({
+            "seq": 4,
+            "type": "request",
+            "command": "launch",
+            "arguments": {"file": kt_file.to_string_lossy(), "mainClass": "com.other.Explicit"}
+        }));
+        assert!(rewrite_dap_client_message(explicit_launch.as_bytes(), &map).is_none());
+
+        // Bracketed @file:[...] and raw string before/after
+        assert_eq!(
+            derive_kotlin_main_class(
+                "/w/Main.kt",
+                "@file:[Suppress(\"unused\") JvmName(\"Bracketed\")]\npackage p\nfun main() {}"
+            )
+            .as_deref(),
+            Some("p.Bracketed")
+        );
+        assert_eq!(
+            derive_kotlin_main_class(
+                "/w/Main.kt",
+                "val s = \"\"\"\npackage fake.pkg\n@file:JvmName(\"Fake\")\n\"\"\"\nfun main() {}"
+            )
+            .as_deref(),
+            Some("MainKt")
+        );
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn rewrites_jrt_and_zip_stack_traces_and_jrt_breakpoints_and_preserves_half_close_reply() {
+        let root = std::env::temp_dir().join(format!("kotlin-dap-jrt-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        // Register a cached decompiled jrt:// URI and verify setBreakpoints reverse-maps it
+        let jrt_uri = "jrt:///Library/Java/Home!/java.base/java/lang/String.class";
+        let cached_jrt = map
+            .register_decompiled(jrt_uri, "package java.lang; class String {}", Some("java"))
+            .unwrap();
+        let cached_jrt_path = file_uri_to_path(&cached_jrt)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let bp_jrt = encode_lsp(&json!({
+            "seq": 5,
+            "type": "request",
+            "command": "setBreakpoints",
+            "arguments": {"source": {"path": cached_jrt_path}, "breakpoints": [{"line": 1}]}
+        }));
+        let bp_rewritten = rewrite_dap_client_message(bp_jrt.as_bytes(), &map).unwrap();
+        assert_eq!(bp_rewritten["arguments"]["source"]["path"], jrt_uri);
+
+        // Create a .zip source archive and verify stackTrace resolves .zip!/
+        let zip_path = root.join("src.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(file);
+            w.start_file("java.base/java/lang/Object.java", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"package java.lang; public class Object {}")
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let zip_uri = format!(
+            "jar://{}!/java.base/java/lang/Object.java",
+            zip_path.to_string_lossy()
+        );
+        let st_zip = encode_lsp(&json!({
+            "seq": 6,
+            "request_seq": 6,
+            "type": "response",
+            "success": true,
+            "command": "stackTrace",
+            "body": {
+                "stackFrames": [
+                    {"id": 1, "name": "Object.<init>", "source": {"path": zip_uri, "sourceReference": 11}},
+                    {"id": 2, "name": "String.<init>", "source": {"path": jrt_uri, "sourceReference": 12}}
+                ]
+            }
+        }));
+        let st_rewritten = rewrite_dap_server_message(st_zip.as_bytes(), &map).unwrap();
+        let frame0_path = st_rewritten["body"]["stackFrames"][0]["source"]["path"]
+            .as_str()
+            .unwrap();
+        assert!(Path::new(frame0_path).is_file());
+        assert!(st_rewritten["body"]["stackFrames"][0]["source"]
+            .get("sourceReference")
+            .is_none());
+        // Already-cached jrt:// also resolves synchronously via uri_map
+        let frame1_path = st_rewritten["body"]["stackFrames"][1]["source"]["path"]
+            .as_str()
+            .unwrap();
+        assert!(Path::new(frame1_path).is_file());
+
+        // Half-close: client sends disconnect + shuts down write side, still receives server reply
+        let mock_server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server_port = mock_server.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = mock_server.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = LspReader::new(BufReader::new(sock.try_clone().unwrap()));
+            let raw = reader.read_message().unwrap().unwrap();
+            let req = parse_lsp_content(&raw).unwrap();
+            assert_eq!(req["command"], "disconnect");
+            // Wait for client's clean EOF before replying
+            assert!(reader.read_message().unwrap().is_none());
+            let resp = encode_lsp(&json!({
+                "seq": 9,
+                "request_seq": 7,
+                "type": "response",
+                "success": true,
+                "command": "disconnect"
+            }));
+            write_raw(&mut sock, resp.as_bytes()).unwrap();
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let relay_port =
+            spawn_one_shot_relay(server_port, map, shutdown, Duration::from_secs(5)).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let disc = encode_lsp(&json!({
+            "seq": 7,
+            "type": "request",
+            "command": "disconnect"
+        }));
+        write_raw(&mut client, disc.as_bytes()).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let mut client_reader = LspReader::new(BufReader::new(client));
+        let reply = parse_lsp_content(&client_reader.read_message().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["command"], "disconnect");
+        assert_eq!(reply["success"], true);
+
+        srv.join().unwrap();
         cleanup_dir(&root);
     }
 }

@@ -60,6 +60,16 @@
           "items": { "type": "string" },
           "description": "Extra classpath entries appended to the resolved module classpath."
         },
+        "additionalModulePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra JVM module path entries appended to the resolved module path."
+        },
+        "moduleContentPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional module content root paths for symbol and source resolution."
+        },
         "javaExec": {
           "type": "string",
           "description": "Path to a specific java executable."
@@ -109,7 +119,7 @@
         },
         "hostName": {
           "type": "string",
-          "description": "Host name or IP address of the target JVM (defaults to 127.0.0.1)."
+          "description": "Target JVM host name (IntelliJ Kotlin LSP currently attaches on 127.0.0.1; use SSH/local port forwarding for remote JVMs)."
         },
         "moduleName": {
           "type": "string",
