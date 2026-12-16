@@ -5,23 +5,31 @@ use crate::language_servers::{KotlinLSP, KotlinLanguageServer};
 
 const EXTENSION_ONLY_KEYS: &[&str] = &["proxy_path", "jvm_args"];
 const IJ_JAVA_OPTIONS_ENV: &str = "IJ_JAVA_OPTIONS";
+const KOTLIN_LSP_SECTION: &str = "jetbrains.kotlin";
 
-pub fn default_kotlin_lsp_config() -> Value {
+fn default_kotlin_lsp_section() -> Value {
     serde_json::json!({
-        "jetbrains": {
-            "kotlin": {
-                "hints": {
-                    "parameters": true,
-                    "type": {
-                        "variable": true,
-                        "property": true,
-                        "function": {
-                            "return": true
-                        }
-                    }
+        "hints": {
+            "parameters": true,
+            "type": {
+                "variable": true,
+                "property": true,
+                "function": {
+                    "return": true
                 }
             }
         }
+    })
+}
+
+#[cfg(test)]
+pub fn default_kotlin_lsp_config() -> Value {
+    let section = default_kotlin_lsp_section();
+    serde_json::json!({
+        "jetbrains": {
+            "kotlin": section
+        },
+        KOTLIN_LSP_SECTION: section
     })
 }
 
@@ -33,10 +41,11 @@ pub fn build_workspace_configuration(language_server_id: &str, settings: Option<
     }
 
     if language_server_id == KotlinLSP::LANGUAGE_SERVER_ID {
-        let mut merged = match default_kotlin_lsp_config() {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
+        let mut merged = Map::new();
+        merged.insert(
+            "jetbrains".to_string(),
+            serde_json::json!({ "kotlin": default_kotlin_lsp_section() }),
+        );
 
         if let Some(Value::Object(mut user_map)) = settings {
             for key in EXTENSION_ONLY_KEYS {
@@ -44,6 +53,18 @@ pub fn build_workspace_configuration(language_server_id: &str, settings: Option<
             }
             let expanded = expand_dotted_object(user_map);
             deep_merge_objects(&mut merged, expanded);
+        }
+
+        // Zed resolves `workspace/configuration` section queries via a literal top-level
+        // `Value::get(section)` lookup rather than splitting on `.`, so mirror the merged
+        // `jetbrains.kotlin` object onto the literal `"jetbrains.kotlin"` key.
+        if let Some(section) = merged
+            .get("jetbrains")
+            .and_then(Value::as_object)
+            .and_then(|jb| jb.get("kotlin"))
+            .cloned()
+        {
+            merged.insert(KOTLIN_LSP_SECTION.to_string(), section);
         }
 
         return Value::Object(merged);
@@ -249,25 +270,22 @@ mod tests {
     #[test]
     fn kotlin_lsp_defaults_enable_singular_type_and_parameter_hints() {
         let cfg = build_workspace_configuration(KotlinLSP::LANGUAGE_SERVER_ID, None);
-        assert_eq!(
-            cfg,
-            json!({
-                "jetbrains": {
-                    "kotlin": {
-                        "hints": {
-                            "parameters": true,
-                            "type": {
-                                "variable": true,
-                                "property": true,
-                                "function": {
-                                    "return": true
-                                }
-                            }
-                        }
+        let expected_section = json!({
+            "hints": {
+                "parameters": true,
+                "type": {
+                    "variable": true,
+                    "property": true,
+                    "function": {
+                        "return": true
                     }
                 }
-            })
-        );
+            }
+        });
+        // Zed resolves `workspace/configuration` section `"jetbrains.kotlin"` via a literal
+        // top-level `.get("jetbrains.kotlin")` lookup on the returned JSON object.
+        assert_eq!(cfg.get("jetbrains.kotlin"), Some(&expected_section));
+        assert_eq!(cfg["jetbrains"]["kotlin"], expected_section);
     }
 
     #[test]
@@ -294,28 +312,23 @@ mod tests {
 
         assert!(cfg.get("proxy_path").is_none());
         assert!(cfg.get("jvm_args").is_none());
-        assert_eq!(
-            cfg,
-            json!({
-                "jetbrains": {
-                    "kotlin": {
-                        "hints": {
-                            "parameters": false,
-                            "type": {
-                                "variable": false,
-                                "property": false,
-                                "function": {
-                                    "return": true
-                                }
-                            }
-                        },
-                        "custom": {
-                            "flag": "on"
-                        }
+        let expected_section = json!({
+            "hints": {
+                "parameters": false,
+                "type": {
+                    "variable": false,
+                    "property": false,
+                    "function": {
+                        "return": true
                     }
                 }
-            })
-        );
+            },
+            "custom": {
+                "flag": "on"
+            }
+        });
+        assert_eq!(cfg.get("jetbrains.kotlin"), Some(&expected_section));
+        assert_eq!(cfg["jetbrains"]["kotlin"], expected_section);
     }
 
     #[test]
@@ -487,5 +500,18 @@ mod tests {
             Some(json!({ "jetbrains.kotlin.hints": false })),
         );
         assert_eq!(scalar_override["jetbrains"]["kotlin"]["hints"], json!(false));
+        assert_eq!(scalar_override["jetbrains.kotlin"]["hints"], json!(false));
+
+        // Literal top-level `"jetbrains.kotlin"` object merges cleanly with defaults
+        let literal_section = build_workspace_configuration(
+            KotlinLSP::LANGUAGE_SERVER_ID,
+            Some(json!({
+                "jetbrains.kotlin": {
+                    "hints": { "parameters": false }
+                }
+            })),
+        );
+        assert_eq!(literal_section["jetbrains.kotlin"]["hints"]["parameters"], json!(false));
+        assert_eq!(literal_section["jetbrains.kotlin"]["hints"]["type"]["variable"], json!(true));
     }
 }
