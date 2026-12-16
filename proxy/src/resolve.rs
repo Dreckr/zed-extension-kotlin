@@ -3,8 +3,217 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 use crate::uri_map::{percent_decode, UriMap};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncResolve {
+    Unchanged,
+    Resolved(String),
+    NeedsDecompile,
+}
+
+pub fn resolve_uri_sync(uri: &str, uri_map: &UriMap) -> SyncResolve {
+    if is_jrt_uri(uri) {
+        return match uri_map.lookup_cached_decompiled(uri) {
+            Some(cached) => SyncResolve::Resolved(cached),
+            None => SyncResolve::NeedsDecompile,
+        };
+    }
+
+    let Some((archive_uri, inner_raw)) = split_archive_uri(uri) else {
+        return SyncResolve::Unchanged;
+    };
+    let archive_path = uri_to_path(archive_uri);
+    let inner = percent_decode(inner_raw.trim_start_matches('/'));
+
+    if is_binary_archive_entry(&inner) {
+        return match uri_map.lookup_cached_decompiled(uri) {
+            Some(cached) => SyncResolve::Resolved(cached),
+            None => SyncResolve::NeedsDecompile,
+        };
+    }
+
+    if let Some(file_uri) = uri_map.extract_and_register(uri, &archive_path, &inner) {
+        return SyncResolve::Resolved(file_uri);
+    }
+
+    match uri_map.lookup_cached_decompiled(uri) {
+        Some(cached) => SyncResolve::Resolved(cached),
+        None => SyncResolve::NeedsDecompile,
+    }
+}
+
+pub fn collect_decompile_uris(
+    msg: &Value,
+    kind: ResponseRewriteKind,
+    uri_map: &UriMap,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut visit = |uri: &str| {
+        if !seen.contains(uri) && resolve_uri_sync(uri, uri_map) == SyncResolve::NeedsDecompile {
+            seen.insert(uri.to_string());
+            out.push(uri.to_string());
+        }
+    };
+
+    match kind {
+        ResponseRewriteKind::Locations => {
+            let items: Vec<&Value> = match msg.get("result") {
+                Some(Value::Array(arr)) => arr.iter().collect(),
+                Some(obj @ Value::Object(_)) => vec![obj],
+                _ => Vec::new(),
+            };
+            for loc in items {
+                for key in ["uri", "targetUri"] {
+                    if let Some(u) = loc.get(key).and_then(Value::as_str) {
+                        visit(u);
+                    }
+                }
+            }
+        }
+        ResponseRewriteKind::WorkspaceSymbols => {
+            if let Some(Value::Array(arr)) = msg.get("result") {
+                for sym in arr {
+                    if let Some(u) = sym.pointer("/location/uri").and_then(Value::as_str) {
+                        visit(u);
+                    }
+                }
+            }
+        }
+        ResponseRewriteKind::HierarchyItems => {
+            if let Some(Value::Array(arr)) = msg.get("result") {
+                for item in arr {
+                    if let Some(u) = item.get("uri").and_then(Value::as_str) {
+                        visit(u);
+                    }
+                }
+            }
+        }
+        ResponseRewriteKind::IncomingCalls => {
+            if let Some(Value::Array(arr)) = msg.get("result") {
+                for call in arr {
+                    if let Some(u) = call.pointer("/from/uri").and_then(Value::as_str) {
+                        visit(u);
+                    }
+                }
+            }
+        }
+        ResponseRewriteKind::OutgoingCalls => {
+            if let Some(Value::Array(arr)) = msg.get("result") {
+                for call in arr {
+                    if let Some(u) = call.pointer("/to/uri").and_then(Value::as_str) {
+                        visit(u);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn rewrite_response_with_extra(
+    msg: &mut Value,
+    kind: ResponseRewriteKind,
+    uri_map: &UriMap,
+    extra: &HashMap<String, String>,
+) -> bool {
+    match kind {
+        ResponseRewriteKind::Locations => {
+            let results = match msg.get_mut("result") {
+                Some(Value::Array(arr)) => arr.iter_mut().collect::<Vec<_>>(),
+                Some(obj @ Value::Object(_)) => vec![obj],
+                _ => return false,
+            };
+            let mut rewritten = false;
+            for loc in results {
+                for key in ["uri", "targetUri"] {
+                    if rewrite_object_uri_field(loc, key, uri_map, extra) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::WorkspaceSymbols => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for sym in arr {
+                if let Some(loc) = sym.get_mut("location") {
+                    if rewrite_object_uri_field(loc, "uri", uri_map, extra) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::HierarchyItems => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for item in arr {
+                if rewrite_object_uri_field(item, "uri", uri_map, extra) {
+                    rewritten = true;
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::IncomingCalls => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for call in arr {
+                if let Some(from) = call.get_mut("from") {
+                    if rewrite_object_uri_field(from, "uri", uri_map, extra) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+        ResponseRewriteKind::OutgoingCalls => {
+            let Some(Value::Array(arr)) = msg.get_mut("result") else {
+                return false;
+            };
+            let mut rewritten = false;
+            for call in arr {
+                if let Some(to) = call.get_mut("to") {
+                    if rewrite_object_uri_field(to, "uri", uri_map, extra) {
+                        rewritten = true;
+                    }
+                }
+            }
+            rewritten
+        }
+    }
+}
+
+pub fn parse_decompile_result(msg: &Value) -> Option<(String, Option<String>)> {
+    if msg.get("error").is_some() {
+        return None;
+    }
+    let result = msg.get("result")?;
+    if let Some(code) = result.as_str() {
+        return Some((code.to_string(), None));
+    }
+    let code = result.get("code").and_then(Value::as_str)?;
+    let language = result
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((code.to_string(), language))
+}
+
+fn is_jrt_uri(uri: &str) -> bool {
+    uri.len() >= 4 && uri[..4].eq_ignore_ascii_case("jrt:")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseRewriteKind {
@@ -51,85 +260,27 @@ pub fn rewrite_response(
     kind: ResponseRewriteKind,
     uri_map: &UriMap,
 ) -> bool {
-    match kind {
-        ResponseRewriteKind::Locations => {
-            let results = match msg.get_mut("result") {
-                Some(Value::Array(arr)) => arr.iter_mut().collect::<Vec<_>>(),
-                Some(obj @ Value::Object(_)) => vec![obj],
-                _ => return false,
-            };
-            let mut rewritten = false;
-            for loc in results {
-                for key in ["uri", "targetUri"] {
-                    if rewrite_object_uri_field(loc, key, uri_map) {
-                        rewritten = true;
-                    }
-                }
-            }
-            rewritten
-        }
-        ResponseRewriteKind::WorkspaceSymbols => {
-            let Some(Value::Array(arr)) = msg.get_mut("result") else {
-                return false;
-            };
-            let mut rewritten = false;
-            for sym in arr {
-                if let Some(loc) = sym.get_mut("location") {
-                    if rewrite_object_uri_field(loc, "uri", uri_map) {
-                        rewritten = true;
-                    }
-                }
-            }
-            rewritten
-        }
-        ResponseRewriteKind::HierarchyItems => {
-            let Some(Value::Array(arr)) = msg.get_mut("result") else {
-                return false;
-            };
-            let mut rewritten = false;
-            for item in arr {
-                if rewrite_object_uri_field(item, "uri", uri_map) {
-                    rewritten = true;
-                }
-            }
-            rewritten
-        }
-        ResponseRewriteKind::IncomingCalls => {
-            let Some(Value::Array(arr)) = msg.get_mut("result") else {
-                return false;
-            };
-            let mut rewritten = false;
-            for call in arr {
-                if let Some(from) = call.get_mut("from") {
-                    if rewrite_object_uri_field(from, "uri", uri_map) {
-                        rewritten = true;
-                    }
-                }
-            }
-            rewritten
-        }
-        ResponseRewriteKind::OutgoingCalls => {
-            let Some(Value::Array(arr)) = msg.get_mut("result") else {
-                return false;
-            };
-            let mut rewritten = false;
-            for call in arr {
-                if let Some(to) = call.get_mut("to") {
-                    if rewrite_object_uri_field(to, "uri", uri_map) {
-                        rewritten = true;
-                    }
-                }
-            }
-            rewritten
-        }
-    }
+    rewrite_response_with_extra(msg, kind, uri_map, &HashMap::new())
 }
 
-fn rewrite_object_uri_field(obj: &mut Value, key: &str, uri_map: &UriMap) -> bool {
+fn rewrite_object_uri_field(
+    obj: &mut Value,
+    key: &str,
+    uri_map: &UriMap,
+    extra: &HashMap<String, String>,
+) -> bool {
     let Some(uri) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else {
         return false;
     };
-    let Some(new_uri) = resolve_archive_uri(&uri, uri_map) else {
+    let resolved = if let Some(u) = extra.get(&uri) {
+        Some(u.clone())
+    } else {
+        match resolve_uri_sync(&uri, uri_map) {
+            SyncResolve::Resolved(u) => Some(u),
+            SyncResolve::Unchanged | SyncResolve::NeedsDecompile => None,
+        }
+    };
+    let Some(new_uri) = resolved else {
         return false;
     };
     if let Some(slot) = obj.get_mut(key) {
@@ -137,27 +288,6 @@ fn rewrite_object_uri_field(obj: &mut Value, key: &str, uri_map: &UriMap) -> boo
         return true;
     }
     false
-}
-
-fn resolve_archive_uri(uri: &str, uri_map: &UriMap) -> Option<String> {
-    let (archive_uri, inner_raw) = split_archive_uri(uri)?;
-    let archive_path = uri_to_path(archive_uri);
-    let inner = percent_decode(inner_raw.trim_start_matches('/'));
-
-    // Skip compiled bytecode and Kotlin binary metadata entries in Slice 1
-    // (handled via `decompile` in Slice 2).
-    if is_binary_archive_entry(&inner) {
-        lsp_warn!("skipping binary archive entry without sources: {uri}");
-        return None;
-    }
-
-    match uri_map.extract_and_register(uri, &archive_path, &inner) {
-        Some(file_uri) => Some(file_uri),
-        None => {
-            lsp_warn!("failed to extract archive entry {inner} from {archive_path}");
-            None
-        }
-    }
 }
 
 pub fn rewrite_request_uris(msg: &mut Value, uri_map: &UriMap) -> bool {
@@ -481,5 +611,71 @@ mod tests {
         );
 
         cleanup_dir(&root);
+    }
+
+    #[test]
+    fn classifies_sync_vs_needs_decompile_and_deduplicates_targets() {
+        let root = std::env::temp_dir().join(format!("kotlin-lsp-sync-{}", std::process::id()));
+        cleanup_dir(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jar = fixture_jar(&root);
+        let map = UriMap::new(root.join("kotlin-lsp-sources"));
+
+        let src_uri = format!("jar://{}!/kotlin/Boolean.kt", jar.to_string_lossy());
+        let cls_uri = format!("jar://{}!/kotlin/Binary.class", jar.to_string_lossy());
+        let jrt_uri = "jrt:///opt/jdk!/java.base/java/lang/String.class";
+
+        assert_eq!(
+            resolve_uri_sync("file:///workspace/Main.kt", &map),
+            SyncResolve::Unchanged
+        );
+        assert!(matches!(
+            resolve_uri_sync(&src_uri, &map),
+            SyncResolve::Resolved(u) if u.starts_with("file://")
+        ));
+        assert_eq!(resolve_uri_sync(&cls_uri, &map), SyncResolve::NeedsDecompile);
+        assert_eq!(resolve_uri_sync(jrt_uri, &map), SyncResolve::NeedsDecompile);
+
+        let resp = json!({"jsonrpc":"2.0","id":1,"result":[
+            {"uri": cls_uri}, {"uri": cls_uri}, {"uri": jrt_uri}, {"uri": src_uri}
+        ]});
+        assert_eq!(
+            collect_decompile_uris(&resp, ResponseRewriteKind::Locations, &map),
+            vec![cls_uri.clone(), jrt_uri.to_string()]
+        );
+
+        let cached_cls = map
+            .register_decompiled(&cls_uri, "class Binary", Some("kotlin"))
+            .unwrap();
+        assert_eq!(
+            resolve_uri_sync(&cls_uri, &map),
+            SyncResolve::Resolved(cached_cls)
+        );
+
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn parses_decompile_object_bare_string_and_errors() {
+        assert_eq!(
+            parse_decompile_result(
+                &json!({"id":"p-1","result":{"code":"class A","language":"kotlin"}})
+            ),
+            Some(("class A".to_string(), Some("kotlin".to_string())))
+        );
+        assert_eq!(
+            parse_decompile_result(&json!({"id":"p-1","result":"class B"})),
+            Some(("class B".to_string(), None))
+        );
+        assert_eq!(
+            parse_decompile_result(&json!({"id":"p-1","result":null})),
+            None
+        );
+        assert_eq!(
+            parse_decompile_result(
+                &json!({"id":"p-1","error":{"code":-32603,"message":"fail"}})
+            ),
+            None
+        );
     }
 }
