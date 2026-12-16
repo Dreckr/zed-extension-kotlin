@@ -1,0 +1,419 @@
+use std::collections::{BTreeMap, HashMap};
+use zed_extension_api::serde_json::{self, Map, Value};
+
+use crate::language_servers::{KotlinLSP, KotlinLanguageServer};
+
+const EXTENSION_ONLY_KEYS: &[&str] = &["proxy_path", "jvm_args"];
+const IJ_JAVA_OPTIONS_ENV: &str = "IJ_JAVA_OPTIONS";
+
+pub fn default_kotlin_lsp_config() -> Value {
+    serde_json::json!({
+        "jetbrains": {
+            "kotlin": {
+                "hints": {
+                    "parameters": true,
+                    "type": {
+                        "variable": true,
+                        "property": true,
+                        "function": {
+                            "return": true
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn build_workspace_configuration(language_server_id: &str, settings: Option<Value>) -> Value {
+    if language_server_id == KotlinLanguageServer::LANGUAGE_SERVER_ID {
+        return serde_json::json!({
+            "kotlin": settings.unwrap_or_default()
+        });
+    }
+
+    if language_server_id == KotlinLSP::LANGUAGE_SERVER_ID {
+        let mut merged = match default_kotlin_lsp_config() {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+
+        if let Some(Value::Object(mut user_map)) = settings {
+            for key in EXTENSION_ONLY_KEYS {
+                user_map.remove(*key);
+            }
+            let expanded = expand_dotted_object(user_map);
+            deep_merge_objects(&mut merged, expanded);
+        }
+
+        return Value::Object(merged);
+    }
+
+    settings.unwrap_or_default()
+}
+
+fn expand_dotted_object(map: Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (key, value) in map {
+        let expanded_val = match value {
+            Value::Object(nested) => Value::Object(expand_dotted_object(nested)),
+            other => other,
+        };
+
+        if key.contains('.') && key.split('.').all(|seg| !seg.is_empty()) {
+            let segments: Vec<&str> = key.split('.').collect();
+            insert_nested_path(&mut out, &segments, expanded_val);
+        } else {
+            insert_merged_key(&mut out, key, expanded_val);
+        }
+    }
+    out
+}
+
+fn insert_nested_path(target: &mut Map<String, Value>, segments: &[&str], value: Value) {
+    let Some((&first, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        insert_merged_key(target, first.to_string(), value);
+        return;
+    }
+
+    let entry = target
+        .entry(first.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Value::Object(child) = entry {
+        insert_nested_path(child, rest, value);
+    }
+}
+
+fn insert_merged_key(target: &mut Map<String, Value>, key: String, value: Value) {
+    match (target.get_mut(&key), value) {
+        (Some(Value::Object(existing)), Value::Object(incoming)) => {
+            deep_merge_objects(existing, incoming);
+        }
+        (_, val) => {
+            target.insert(key, val);
+        }
+    }
+}
+
+fn deep_merge_objects(base: &mut Map<String, Value>, overlay: Map<String, Value>) {
+    for (key, value) in overlay {
+        insert_merged_key(base, key, value);
+    }
+}
+
+pub fn build_kotlin_lsp_args(user_args: Option<&[String]>) -> Vec<String> {
+    let Some(args) = user_args.filter(|a| !a.is_empty()) else {
+        return vec!["--stdio".to_string()];
+    };
+
+    let has_transport = args.iter().any(|arg| {
+        arg == "--stdio"
+            || arg == "--socket"
+            || arg.starts_with("--socket=")
+            || arg == "--unix-socket"
+            || arg.starts_with("--unix-socket=")
+    });
+
+    if has_transport {
+        args.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(args.len() + 1);
+        out.push("--stdio".to_string());
+        out.extend(args.iter().cloned());
+        out
+    }
+}
+
+pub fn extract_jvm_args(settings: Option<&Value>) -> Option<String> {
+    let raw = settings?.get("jvm_args")?;
+    match raw {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Array(items) => {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn needs_shell_ij_java_options(
+    binary_env: Option<&HashMap<String, String>>,
+    settings: Option<&Value>,
+) -> bool {
+    extract_jvm_args(settings).is_some()
+        && !binary_env.is_some_and(|env| env.contains_key(IJ_JAVA_OPTIONS_ENV))
+}
+
+pub fn build_kotlin_lsp_env(
+    binary_env: Option<&HashMap<String, String>>,
+    settings: Option<&Value>,
+    shell_ij_java_options: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env_map: BTreeMap<String, String> = binary_env
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if let Some(jvm_args) = extract_jvm_args(settings) {
+        let merged = match env_map.get(IJ_JAVA_OPTIONS_ENV) {
+            Some(existing) => join_jvm_options(existing, &jvm_args),
+            None => match shell_ij_java_options {
+                Some(shell_opts) => join_jvm_options(shell_opts, &jvm_args),
+                None => jvm_args,
+            },
+        };
+        env_map.insert(IJ_JAVA_OPTIONS_ENV.to_string(), merged);
+    }
+
+    env_map.into_iter().collect()
+}
+
+pub fn build_plain_env(binary_env: Option<&HashMap<String, String>>) -> Vec<(String, String)> {
+    let env_map: BTreeMap<String, String> = binary_env
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    env_map.into_iter().collect()
+}
+
+fn join_jvm_options(base: &str, extra: &str) -> String {
+    let base = base.trim();
+    if base.is_empty() {
+        extra.to_string()
+    } else {
+        format!("{base} {extra}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn kotlin_language_server_keeps_kotlin_wrapper() {
+        let cfg = build_workspace_configuration(
+            KotlinLanguageServer::LANGUAGE_SERVER_ID,
+            Some(json!({ "compiler": { "jvm": { "target": "17" } } })),
+        );
+        assert_eq!(
+            cfg,
+            json!({ "kotlin": { "compiler": { "jvm": { "target": "17" } } } })
+        );
+
+        let empty = build_workspace_configuration(KotlinLanguageServer::LANGUAGE_SERVER_ID, None);
+        assert_eq!(empty, json!({ "kotlin": null }));
+    }
+
+    #[test]
+    fn kotlin_lsp_defaults_enable_singular_type_and_parameter_hints() {
+        let cfg = build_workspace_configuration(KotlinLSP::LANGUAGE_SERVER_ID, None);
+        assert_eq!(
+            cfg,
+            json!({
+                "jetbrains": {
+                    "kotlin": {
+                        "hints": {
+                            "parameters": true,
+                            "type": {
+                                "variable": true,
+                                "property": true,
+                                "function": {
+                                    "return": true
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn kotlin_lsp_expands_dotted_keys_merges_siblings_and_strips_extension_keys() {
+        let cfg = build_workspace_configuration(
+            KotlinLSP::LANGUAGE_SERVER_ID,
+            Some(json!({
+                "proxy_path": "~/bin/kotlin-lsp-proxy",
+                "jvm_args": ["-Xmx4g"],
+                "jetbrains.kotlin.hints.parameters": false,
+                "jetbrains.kotlin.hints.type.variable": false,
+                "jetbrains": {
+                    "kotlin": {
+                        "hints": {
+                            "type": {
+                                "property": false
+                            }
+                        },
+                        "custom.flag": "on"
+                    }
+                }
+            })),
+        );
+
+        assert!(cfg.get("proxy_path").is_none());
+        assert!(cfg.get("jvm_args").is_none());
+        assert_eq!(
+            cfg,
+            json!({
+                "jetbrains": {
+                    "kotlin": {
+                        "hints": {
+                            "parameters": false,
+                            "type": {
+                                "variable": false,
+                                "property": false,
+                                "function": {
+                                    "return": true
+                                }
+                            }
+                        },
+                        "custom": {
+                            "flag": "on"
+                        }
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn kotlin_lsp_handles_non_object_settings_and_empty_segments_safely() {
+        assert_eq!(
+            build_workspace_configuration(KotlinLSP::LANGUAGE_SERVER_ID, Some(json!(null))),
+            default_kotlin_lsp_config()
+        );
+        assert_eq!(
+            build_workspace_configuration(KotlinLSP::LANGUAGE_SERVER_ID, Some(json!(["bad"]))),
+            default_kotlin_lsp_config()
+        );
+
+        let weird = build_workspace_configuration(
+            KotlinLSP::LANGUAGE_SERVER_ID,
+            Some(json!({
+                ".leading": 1,
+                "trailing.": 2,
+                "a..b": 3
+            })),
+        );
+        assert_eq!(weird[".leading"], json!(1));
+        assert_eq!(weird["trailing."], json!(2));
+        assert_eq!(weird["a..b"], json!(3));
+    }
+
+    #[test]
+    fn build_kotlin_lsp_args_defaults_appends_and_preserves_transport_flags() {
+        assert_eq!(build_kotlin_lsp_args(None), vec!["--stdio"]);
+        assert_eq!(build_kotlin_lsp_args(Some(&[])), vec!["--stdio"]);
+
+        let extra = vec!["--log-level=DEBUG".to_string()];
+        assert_eq!(
+            build_kotlin_lsp_args(Some(&extra)),
+            vec!["--stdio", "--log-level=DEBUG"]
+        );
+
+        for transport in [
+            vec!["--stdio".to_string(), "--log-level=DEBUG".to_string()],
+            vec!["--socket=9999".to_string()],
+            vec!["--socket".to_string(), "9999".to_string()],
+            vec!["--unix-socket=/tmp/kotlin.sock".to_string()],
+            vec!["--unix-socket".to_string(), "/tmp/kotlin.sock".to_string()],
+        ] {
+            assert_eq!(build_kotlin_lsp_args(Some(&transport)), transport);
+        }
+    }
+
+    #[test]
+    fn build_kotlin_lsp_env_forwards_env_merges_jvm_args_and_preserves_shell_options() {
+        let mut base = HashMap::new();
+        base.insert("JAVA_HOME".to_string(), "/opt/jdk".to_string());
+        base.insert("A_VAR".to_string(), "1".to_string());
+
+        // Plain env is deterministic (sorted by key)
+        assert_eq!(
+            build_plain_env(Some(&base)),
+            vec![
+                ("A_VAR".to_string(), "1".to_string()),
+                ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
+            ]
+        );
+
+        // No jvm_args -> does not need shell env, does not inject IJ_JAVA_OPTIONS
+        assert!(!needs_shell_ij_java_options(Some(&base), None));
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&base), None, Some("-Dshell=1")),
+            vec![
+                ("A_VAR".to_string(), "1".to_string()),
+                ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
+            ]
+        );
+
+        // Array jvm_args without IJ_JAVA_OPTIONS in binary.env -> preserves shell IJ_JAVA_OPTIONS
+        let array_settings = json!({ "jvm_args": ["-Xmx4g", " ", "-Dfoo=bar"] });
+        assert!(needs_shell_ij_java_options(
+            Some(&base),
+            Some(&array_settings)
+        ));
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&base), Some(&array_settings), Some("-Dshell=1")),
+            vec![
+                ("A_VAR".to_string(), "1".to_string()),
+                (
+                    "IJ_JAVA_OPTIONS".to_string(),
+                    "-Dshell=1 -Xmx4g -Dfoo=bar".to_string()
+                ),
+                ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
+            ]
+        );
+
+        // String jvm_args without shell IJ_JAVA_OPTIONS
+        let str_settings = json!({ "jvm_args": "  -Xmx2g  " });
+        assert_eq!(
+            build_kotlin_lsp_env(None, Some(&str_settings), None),
+            vec![("IJ_JAVA_OPTIONS".to_string(), "-Xmx2g".to_string())]
+        );
+
+        // binary.env IJ_JAVA_OPTIONS takes precedence over shell and jvm_args appends to it
+        let mut with_ij = base.clone();
+        with_ij.insert("IJ_JAVA_OPTIONS".to_string(), "-Dexisting=1".to_string());
+        assert!(!needs_shell_ij_java_options(
+            Some(&with_ij),
+            Some(&array_settings)
+        ));
+        assert_eq!(
+            build_kotlin_lsp_env(Some(&with_ij), Some(&array_settings), Some("-Dshell=1")),
+            vec![
+                ("A_VAR".to_string(), "1".to_string()),
+                (
+                    "IJ_JAVA_OPTIONS".to_string(),
+                    "-Dexisting=1 -Xmx4g -Dfoo=bar".to_string()
+                ),
+                ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
+            ]
+        );
+    }
+}
