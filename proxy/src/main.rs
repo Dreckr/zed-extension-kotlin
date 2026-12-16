@@ -13,6 +13,7 @@
 
 #[macro_use]
 mod log;
+mod bridge;
 mod commands;
 mod dap_relay;
 mod decompile;
@@ -23,6 +24,7 @@ mod platform;
 mod resolve;
 mod uri_map;
 
+use bridge::BridgeServer;
 use commands::{
     augment_initialize_response, extract_workspace_root, inject_code_actions,
     is_proxy_code_action_resolve, should_inject_code_actions, translate_server_notification,
@@ -395,10 +397,30 @@ fn main() {
     let command_runner = CommandRunner::new(
         Arc::clone(&shared_stdin),
         Arc::clone(&pending),
-        uri_map,
+        uri_map.clone(),
         output.clone(),
         Arc::clone(&state.workspace_root),
     );
+    let bridge = env::var("KOTLIN_LSP_PROXY_BRIDGE_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|path| {
+            match BridgeServer::start(
+                std::path::PathBuf::from(&path),
+                Arc::clone(&shared_stdin),
+                Arc::clone(&pending),
+                uri_map,
+            ) {
+                Ok(b) => {
+                    lsp_info!("kotlin-lsp-proxy HTTP bridge listening on 127.0.0.1:{}", b.port());
+                    Some(b)
+                }
+                Err(err) => {
+                    lsp_error!("Failed to start HTTP bridge at {path}: {err}");
+                    None
+                }
+            }
+        });
     let mode = cached_doc_mode();
 
     // --- Thread 1: Zed stdin -> kotlin-lsp stdin ---
@@ -502,6 +524,9 @@ fn main() {
     alive.store(false, Ordering::Relaxed);
     let _ = shared_stdin.lock().unwrap().take();
     pending.clear();
+    if let Some(bridge_server) = bridge {
+        bridge_server.shutdown();
+    }
     decompile.shutdown();
     command_runner.shutdown();
     let _ = stdout_thread.join();
