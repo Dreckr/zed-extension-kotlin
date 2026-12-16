@@ -33,6 +33,7 @@ use commands::{
 };
 use decompile::{ActiveRewrites, DecompileCoordinator, Priority, RewriteJob, SharedStdin};
 use lsp::{contains_subslice, encode_lsp, parse_lsp_content, raw_has_id, write_raw, LspReader};
+use monorepo::MonorepoManager;
 use output::Output;
 use pending::{PendingResponses, PROXY_ID_PREFIX};
 use platform::spawn_parent_monitor;
@@ -64,6 +65,7 @@ struct ProxyState {
     decompile_supported: AtomicBool,
     code_actions_enabled: bool,
     workspace_root: Arc<Mutex<Option<String>>>,
+    monorepo: Option<MonorepoManager>,
     job_counter: AtomicU64,
     pending: Arc<PendingResponses>,
     uri_map: UriMap,
@@ -86,15 +88,26 @@ impl ProxyState {
             decompile_supported: AtomicBool::new(true),
             code_actions_enabled,
             workspace_root: Arc::new(Mutex::new(None)),
+            monorepo: None,
             job_counter: AtomicU64::new(1),
             pending,
             uri_map,
         }
     }
 
+    fn with_monorepo(mut self, monorepo: MonorepoManager) -> Self {
+        self.monorepo = Some(monorepo);
+        self
+    }
+
     fn needs_server_response_parse(&self, raw: &[u8]) -> bool {
         if contains_subslice(raw, b"intellij/importLog")
             || contains_subslice(raw, b"intellij/buildOutput")
+        {
+            return true;
+        }
+        if self.monorepo.as_ref().is_some_and(MonorepoManager::is_active)
+            && contains_subslice(raw, b"window/showMessage")
         {
             return true;
         }
@@ -135,7 +148,12 @@ fn handle_client_message(
     let maybe_request = raw_has_id(raw);
     let maybe_cached = contains_subslice(raw, state.uri_map.cache_marker().as_bytes());
     let maybe_cancel = contains_subslice(raw, b"$/cancelRequest");
-    if !maybe_request && !maybe_cached && !maybe_cancel {
+    let monorepo_active = state
+        .monorepo
+        .as_ref()
+        .is_some_and(MonorepoManager::is_active);
+    let maybe_did_open = monorepo_active && contains_subslice(raw, b"textDocument/didOpen");
+    if !maybe_request && !maybe_cached && !maybe_cancel && !maybe_did_open {
         return ClientAction::Raw;
     }
 
@@ -150,6 +168,9 @@ fn handle_client_message(
                 if let Some(params) = msg.get("params") {
                     if let Some(root) = extract_workspace_root(params) {
                         *state.workspace_root.lock().unwrap() = Some(root);
+                    }
+                    if let Some(monorepo) = &state.monorepo {
+                        monorepo.configure_from_initialize(params);
                     }
                 }
             } else if state.code_actions_enabled && method == "textDocument/codeAction" {
@@ -201,6 +222,19 @@ fn handle_client_message(
         return ClientAction::Raw;
     }
 
+    if monorepo_active
+        && msg.get("method").and_then(Value::as_str) == Some("textDocument/didOpen")
+    {
+        if let Some(uri) = msg
+            .pointer("/params/textDocument/uri")
+            .and_then(Value::as_str)
+        {
+            if let Some(monorepo) = &state.monorepo {
+                monorepo.note_opened_uri(uri, state.uri_map.cache_marker());
+            }
+        }
+    }
+
     if maybe_cached {
         match route_notification(&msg, &state.uri_map, mode) {
             NotificationAction::ForwardRaw => ClientAction::Raw,
@@ -225,6 +259,13 @@ fn handle_server_message(raw: &[u8], state: &ProxyState) -> ServerAction {
     // in an independent namespace; never evict a client request with the same ID).
     if msg.get("method").is_some() {
         if msg.get("id").is_none() {
+            if let Some(downgraded) = state
+                .monorepo
+                .as_ref()
+                .and_then(|m| m.maybe_downgrade_show_message(&msg))
+            {
+                return ServerAction::Rewritten(downgraded);
+            }
             if let Some(translation) = translate_server_notification(&msg) {
                 return match translation {
                     NotificationTranslation::Log(log_msg) => ServerAction::Rewritten(log_msg),
@@ -383,11 +424,19 @@ fn main() {
     let pending = Arc::new(PendingResponses::new());
     let uri_map = UriMap::default_temp();
     let active: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
-    let state = Arc::new(ProxyState::with_code_actions(
+    let monorepo = MonorepoManager::new(
+        Arc::clone(&shared_stdin),
         Arc::clone(&pending),
-        uri_map.clone(),
-        code_actions_enabled(),
-    ));
+        output.clone(),
+    );
+    let state = Arc::new(
+        ProxyState::with_code_actions(
+            Arc::clone(&pending),
+            uri_map.clone(),
+            code_actions_enabled(),
+        )
+        .with_monorepo(monorepo.clone()),
+    );
     let decompile = DecompileCoordinator::new(
         Arc::clone(&shared_stdin),
         Arc::clone(&pending),
@@ -401,7 +450,8 @@ fn main() {
         uri_map.clone(),
         output.clone(),
         Arc::clone(&state.workspace_root),
-    );
+    )
+    .with_monorepo(monorepo.clone());
     let bridge = env::var("KOTLIN_LSP_PROXY_BRIDGE_FILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -530,6 +580,7 @@ fn main() {
     }
     decompile.shutdown();
     command_runner.shutdown();
+    monorepo.shutdown();
     let _ = stdout_thread.join();
     lsp_info!("kotlin-lsp process exited: {status:?}");
     output.shutdown();
@@ -1202,5 +1253,107 @@ mod tests {
         assert!(parse_code_actions_flag(Some("1")));
         assert!(parse_code_actions_flag(Some("true")));
         assert!(parse_code_actions_flag(Some(" TRUE ")));
+    }
+
+    #[test]
+    fn monorepo_integration_activates_on_empty_root_downgrades_toast_and_reloads_on_did_open() {
+        let dir = std::env::temp_dir().join(format!("kotlin-main-mono-{}", std::process::id()));
+        cleanup_dir(&dir);
+        let svc = dir.join("svc-a");
+        std::fs::create_dir_all(svc.join("src/main/kotlin")).unwrap();
+        std::fs::write(svc.join("settings.gradle.kts"), "").unwrap();
+        let file = svc.join("src/main/kotlin/App.kt");
+        std::fs::write(&file, "fun main() {}").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct TxWriter(std::sync::mpsc::Sender<Vec<u8>>);
+        impl std::io::Write for TxWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.send(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let shared_stdin: SharedStdin = Arc::new(Mutex::new(Some(Box::new(TxWriter(tx)))));
+        let pending = Arc::new(PendingResponses::new());
+        let output = Output::start_with_writer(Box::new(std::io::sink()));
+        let monorepo = MonorepoManager::with_timings(
+            shared_stdin,
+            Arc::clone(&pending),
+            output.clone(),
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+        );
+        let state = ProxyState::new(Arc::clone(&pending), UriMap::new(dir.join("cache")))
+            .with_monorepo(monorepo.clone());
+
+        let init = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "workspaceFolders": [{"uri": uri_map::path_to_file_uri(&dir), "name": "mono"}]
+            }
+        }));
+        assert!(matches!(
+            handle_client_message(init.as_bytes(), &state, |_| false, CachedDocMode::RewriteToArchive),
+            ClientAction::Raw
+        ));
+        assert!(monorepo.is_active());
+
+        // Server's "Project import skipped..." showMessage is downgraded to logMessage
+        let skipped = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "method": "window/showMessage",
+            "params": {
+                "type": 3,
+                "message": "Project import skipped for file:///mono: no supported build system found in the project root"
+            }
+        }));
+        match handle_server_message(skipped.as_bytes(), &state) {
+            ServerAction::Rewritten(msg) => assert_eq!(msg["method"], "window/logMessage"),
+            _ => panic!("expected downgraded logMessage"),
+        }
+
+        // Opening App.kt inside svc-a forwards didOpen raw AND triggers reloadWorkspace for svc-a
+        let did_open = encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri_map::path_to_file_uri(&file),
+                    "languageId": "kotlin",
+                    "version": 1,
+                    "text": "fun main() {}"
+                }
+            }
+        }));
+        assert!(matches!(
+            handle_client_message(
+                did_open.as_bytes(),
+                &state,
+                |_| false,
+                CachedDocMode::RewriteToArchive
+            ),
+            ClientAction::Raw
+        ));
+
+        let chunk = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut reader = LspReader::new(std::io::Cursor::new(chunk));
+        let raw_req = reader.read_message().unwrap().unwrap();
+        let req = parse_lsp_content(&raw_req).unwrap();
+        assert_eq!(req["method"], "intellij/reloadWorkspace");
+        assert_eq!(
+            req["params"]["initializationOptions"]["projects"][0]["type"],
+            "gradle"
+        );
+        let id = req["id"].as_str().unwrap().to_string();
+        pending.complete(&id, json!({"jsonrpc": "2.0", "id": id, "result": null}));
+
+        monorepo.shutdown();
+        output.shutdown();
+        cleanup_dir(&dir);
     }
 }

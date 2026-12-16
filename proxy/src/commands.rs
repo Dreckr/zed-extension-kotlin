@@ -13,6 +13,7 @@ use std::{
 use crate::{
     decompile::SharedStdin,
     lsp::{encode_lsp, write_raw},
+    monorepo::MonorepoManager,
     output::Output,
     pending::PendingResponses,
     resolve::uri_to_path,
@@ -325,6 +326,7 @@ pub struct CommandRunner {
     uri_map: UriMap,
     output: Output,
     workspace_root: Arc<Mutex<Option<String>>>,
+    monorepo: Option<MonorepoManager>,
     active: Arc<Mutex<HashMap<Value, Option<String>>>>,
     lifecycle: Arc<Mutex<RunnerLifecycle>>,
     timeout_override: Option<Duration>,
@@ -344,6 +346,7 @@ impl CommandRunner {
             uri_map,
             output,
             workspace_root,
+            monorepo: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             lifecycle: Arc::new(Mutex::new(RunnerLifecycle {
                 shutdown: false,
@@ -351,6 +354,11 @@ impl CommandRunner {
             })),
             timeout_override: None,
         }
+    }
+
+    pub fn with_monorepo(mut self, monorepo: MonorepoManager) -> Self {
+        self.monorepo = Some(monorepo);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -453,11 +461,16 @@ impl CommandRunner {
                 }
             }
             ProxyCommand::ReimportProject => {
+                let params = self
+                    .monorepo
+                    .as_ref()
+                    .and_then(MonorepoManager::reload_params)
+                    .unwrap_or_else(|| json!({}));
                 self.run_server_command(
                     request_id,
                     command,
                     "intellij/reloadWorkspace",
-                    json!({}),
+                    params,
                     |_result| (3, "Kotlin LSP: workspace reimported".to_string()),
                 );
             }
@@ -1151,5 +1164,62 @@ mod tests {
 
         let r303 = msgs.iter().find(|m| m.get("id") == Some(&json!(303))).unwrap();
         assert!(r303["error"]["message"].as_str().unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn reimport_command_preserves_monorepo_discovered_projects() {
+        let dir = std::env::temp_dir().join(format!("kotlin-cmd-mono-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = dir.join("svc-a");
+        std::fs::create_dir_all(svc.join("src")).unwrap();
+        std::fs::write(svc.join("settings.gradle.kts"), "").unwrap();
+        std::fs::write(svc.join("src/App.kt"), "fun main() {}").unwrap();
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        let shared_stdin: SharedStdin =
+            Arc::new(Mutex::new(Some(Box::new(CaptureWriter { tx: stdin_tx }))));
+        let pending = Arc::new(PendingResponses::new());
+        let output = Output::start_with_writer(Box::new(io::sink()));
+
+        let monorepo = MonorepoManager::with_timings(
+            Arc::clone(&shared_stdin),
+            Arc::clone(&pending),
+            output.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        monorepo.configure_from_initialize(&json!({
+            "workspaceFolders": [{"uri": crate::uri_map::path_to_file_uri(&dir), "name": "mono"}]
+        }));
+        assert!(monorepo.note_opened_uri(
+            &crate::uri_map::path_to_file_uri(&svc.join("src/App.kt")),
+            "kotlin-lsp-sources"
+        ));
+
+        let runner = CommandRunner::new(
+            Arc::clone(&shared_stdin),
+            Arc::clone(&pending),
+            UriMap::new(dir.join("cache")),
+            output.clone(),
+            Arc::new(Mutex::new(None)),
+        )
+        .with_monorepo(monorepo.clone());
+
+        runner.execute(json!(401), ProxyCommand::ReimportProject);
+        let chunk = stdin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let sent = read_all_messages(&chunk);
+        assert_eq!(sent[0]["method"], "intellij/reloadWorkspace");
+        let projects = sent[0]["params"]["initializationOptions"]["projects"]
+            .as_array()
+            .unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["type"], "gradle");
+        let id = sent[0]["id"].as_str().unwrap().to_string();
+        pending.complete(&id, json!({"jsonrpc": "2.0", "id": id, "result": null}));
+
+        runner.shutdown();
+        monorepo.shutdown();
+        output.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
