@@ -8,8 +8,6 @@
   (string_literal)
 ] @string
 
-(character_escape_seq) @string.escape
-
 ; Regex literals
 ; - "[abc]?".toRegex()
 (call_expression
@@ -40,6 +38,8 @@
     (value_arguments
       (value_argument
         (string_literal) @string.regex))))
+
+(character_escape_seq) @string.escape
 
 ; Identifiers
 (simple_identifier) @variable
@@ -361,12 +361,11 @@
   "::"
 ] @punctuation.delimiter
 
-(string_literal
-  (interpolation_identifier_start) @punctuation.special)
-
-(string_literal
-  (interpolation_expression_start) @punctuation.special
-  (interpolation_expression_end) @punctuation.special)
+[
+  (interpolation_identifier_start)
+  (interpolation_expression_start)
+  (interpolation_expression_end)
+] @punctuation.special
 
 ; Comments (placed last so comments always win)
 [
