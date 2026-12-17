@@ -1,12 +1,18 @@
 name: Release Proxy Binary
 
 # Builds the kotlin-lsp-proxy native binary for every supported platform and
-# attaches the archives to the GitHub release, where the extension downloads
-# them from at runtime.
+# attaches the archives (plus SHA256SUMS.txt) to the GitHub release, where the
+# extension downloads them from at runtime.
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach assets to (leave empty for dry-run build)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -22,21 +28,27 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
             asset_name: kotlin-lsp-proxy-darwin-aarch64.tar.gz
+            cross: false
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-15
             asset_name: kotlin-lsp-proxy-darwin-x86_64.tar.gz
+            cross: true
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
             asset_name: kotlin-lsp-proxy-linux-x86_64.tar.gz
+            cross: false
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
             asset_name: kotlin-lsp-proxy-linux-aarch64.tar.gz
+            cross: false
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             asset_name: kotlin-lsp-proxy-windows-x86_64.zip
+            cross: false
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm
             asset_name: kotlin-lsp-proxy-windows-aarch64.zip
+            cross: false
 
     steps:
       - name: Checkout
@@ -48,6 +60,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Test proxy binary
+        if: ${{ !matrix.cross }}
         working-directory: proxy
         run: cargo test --locked --target ${{ matrix.target }}
         shell: bash
@@ -80,6 +93,7 @@ jobs:
   release:
     name: Attach to Release
     needs: build
+    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -88,7 +102,15 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        shell: bash
+        run: |
+          LC_ALL=C sha256sum kotlin-lsp-proxy-*.tar.gz kotlin-lsp-proxy-*.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.event.release.tag_name }}
           files: artifacts/*

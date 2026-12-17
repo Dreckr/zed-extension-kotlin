@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  extension:
+    name: Extension (unit tests + wasm32-wasip2)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Validate JSON and manifest versions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re
+
+          for path in ("languages/kotlin/tasks.json", "debug_adapter_schemas/Kotlin.json"):
+              with open(path, encoding="utf-8") as f:
+                  json.load(f)
+
+          ext_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', open("extension.toml").read()).group(1)
+          cargo_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', open("Cargo.toml").read()).group(1)
+          assert ext_ver == cargo_ver, f"extension.toml ({ext_ver}) != Cargo.toml ({cargo_ver})"
+          print(f"JSON valid; extension version = {ext_ver}")
+          PY
+
+      - name: Run extension unit tests
+        run: cargo test --locked --lib
+
+      - name: Check WASM extension build
+        run: cargo check --locked --target wasm32-wasip2
+
+  proxy:
+    name: Proxy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run proxy tests
+        working-directory: proxy
+        run: cargo test --locked
+        shell: bash

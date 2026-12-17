@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "MIT"
-description = "Native LSP proxy for the Zed Kotlin extension: resolves library/JDK source URIs bidirectionally."
+description = "Native LSP/DAP proxy for the Zed Kotlin extension: JAR/JDK navigation, bytecode decompilation, monorepo discovery, opt-in commands, and JVM/test debugging."
 
 [[bin]]
 name = "kotlin-lsp-proxy"

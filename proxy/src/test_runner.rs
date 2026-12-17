@@ -352,6 +352,16 @@ impl Drop for TestDebugProcess {
                     .stderr(Stdio::null())
                     .status();
             }
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                let _ = Command::new("taskkill")
+                    .args(["/pid", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1081,8 +1091,6 @@ pub fn build_kotest_filter_regex(chain: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::{parse_lsp_content, LspReader};
-    use std::io::BufReader as StdBufReader;
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kotlin-test-runner-{tag}-{}", std::process::id()));
@@ -1210,6 +1218,9 @@ class WordCalcSpec : WordSpec({
     #[test]
     #[cfg(unix)]
     fn streams_dap_output_detects_jdwp_readiness_handles_build_failure_and_cleans_up() {
+        use crate::lsp::{parse_lsp_content, LspReader};
+        use std::io::BufReader as StdBufReader;
+
         let dir = make_temp_dir("spawn");
         let init_file = dir.join("temp.init.gradle");
         fs::write(&init_file, "// temp").unwrap();
