@@ -1,6 +1,7 @@
 name = "Kotlin"
 grammar = "kotlin"
 path_suffixes = ["kt", "kts"]
+debuggers = ["Kotlin"]
 line_comments = ["// "]
 autoclose_before = ";:.,=}])>"
 brackets = [

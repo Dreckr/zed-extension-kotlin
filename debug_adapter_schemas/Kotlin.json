@@ -1,0 +1,164 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "Launch",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": ["launch"],
+          "description": "Launch a Kotlin/JVM application via IntelliJ Kotlin LSP."
+        },
+        "mainClass": {
+          "type": "string",
+          "description": "Fully qualified main class name (e.g. com.example.MainKt). Derived automatically when 'file' is provided."
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the Kotlin source file containing main() (e.g. $ZED_FILE)."
+        },
+        "moduleName": {
+          "type": "string",
+          "description": "Optional IntelliJ/Gradle/Maven module name to resolve classpath and JDK."
+        },
+        "args": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "Program arguments passed to main(args)."
+        },
+        "vmArgs": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "JVM arguments (e.g. -Xmx2g -Denv=dev)."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for the launched JVM process."
+        },
+        "env": {
+          "type": "object",
+          "description": "Environment variables for the launched JVM process.",
+          "additionalProperties": { "type": "string" }
+        },
+        "classPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Explicit JVM classpath entries."
+        },
+        "modulePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Explicit JVM module path entries."
+        },
+        "additionalClassPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra classpath entries appended to the resolved module classpath."
+        },
+        "additionalModulePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra JVM module path entries appended to the resolved module path."
+        },
+        "moduleContentPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional module content root paths for symbol and source resolution."
+        },
+        "javaExec": {
+          "type": "string",
+          "description": "Path to a specific java executable."
+        },
+        "tool": {
+          "type": "string",
+          "description": "Optional build tool identifier (e.g. gradle, maven)."
+        },
+        "projectPath": {
+          "type": "string",
+          "description": "Optional project root path."
+        },
+        "sourceSet": {
+          "type": "string",
+          "description": "Optional source set name (e.g. main, test)."
+        },
+        "toolArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Additional build tool arguments."
+        },
+        "console": {
+          "type": "string",
+          "enum": ["internalConsole", "integratedTerminal", "externalTerminal"],
+          "description": "Console used to run the debuggee."
+        },
+        "noDebug": {
+          "type": "boolean",
+          "description": "Run without attaching the debugger."
+        },
+        "testMode": {
+          "type": "boolean",
+          "description": "Launch a Gradle/Maven test run with JDWP and auto-attach via kotlin-lsp-proxy."
+        },
+        "testClass": {
+          "type": "string",
+          "description": "Test class or Kotest spec simple name (used with testMode)."
+        },
+        "testOuterClass": {
+          "type": "string",
+          "description": "Enclosing outer test class name for JUnit @Nested tests (used with testMode)."
+        },
+        "testMethod": {
+          "type": "string",
+          "description": "Test method name for single-method JUnit debugging (used with testMode)."
+        },
+        "kotestName": {
+          "type": "string",
+          "description": "Kotest test or group name to filter via kotest.filter.tests (used with testMode)."
+        },
+        "testRow": {
+          "oneOf": [
+            { "type": "integer" },
+            { "type": "string" }
+          ],
+          "description": "1-based line number of the Kotest test or group for ancestor resolution."
+        }
+      },
+      "required": ["request"]
+    },
+    {
+      "title": "Attach",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": ["attach"],
+          "description": "Attach to a running JVM with JDWP enabled (e.g. ./gradlew test --debug-jvm)."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "JDWP debug port on the target JVM (default Gradle/Maven port is 5005)."
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Target JVM host name (IntelliJ Kotlin LSP currently attaches on 127.0.0.1; use SSH/local port forwarding for remote JVMs)."
+        },
+        "moduleName": {
+          "type": "string",
+          "description": "Optional module name for source/symbol resolution."
+        },
+        "classPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional classpath entries for symbol resolution."
+        }
+      },
+      "required": ["request", "port"]
+    }
+  ]
+}

@@ -7,7 +7,14 @@
 ("{" @open
   "}" @close)
 
-("<" @open
+(type_parameters
+  "<" @open
   ">" @close)
 
-; ("\"" @open "\"" @close) FIXME: `Invalid node type`. This line exists in the `brackets.scm` for other languages, but errors here.
+(type_arguments
+  "<" @open
+  ">" @close)
+
+(super_expression
+  "<" @open
+  ">" @close)
