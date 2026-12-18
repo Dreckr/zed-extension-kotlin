@@ -195,3 +195,63 @@ Open any Kotlin file in your workspace so `kotlin-lsp` is active, then click a g
 - **One-click Test & Kotest Run / Debug:** Click the gutter icon on JUnit (`@Test`, `@Nested`, test classes), Kotest spec classes (all 10 Kotest testing styles), or individual Kotest test blocks and groups (`describe`, `context`, `it`, `test`, `should`, `given`/`when`/`then`/`and`, `feature`/`scenario`, `expect`, StringSpec, FreeSpec, WordSpec) to run or debug directly. For test debugging, `kotlin-lsp-proxy` launches Gradle or Maven with an ephemeral JDWP debug port, streams build and test output to the Debug Console, attaches IntelliJ's debugger automatically, and cleans up the test process on disconnect. You can also run or debug the current test file via the `test current file` task.
 - **Step into Library & JDK Bytecode:** Stepping into dependencies or JDK frames automatically opens cached sources when available and decompiles source-less `.class` / `jrt://` bytecode on demand through `kotlin-lsp`.
 - **Attach (remote JVMs or custom runs):** Start any JVM with JDWP enabled (for example `-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:5005`) and attach on port `5005`. IntelliJ Kotlin LSP attaches to `127.0.0.1:<port>`, so for remote JVMs forward the JDWP port locally (e.g. `ssh -L 5005:127.0.0.1:5005 user@host`).
+
+## Install from source
+
+### Prerequisites
+
+- [Rust](https://rustup.rs/) installed via `rustup` (Zed requires a `rustup`-managed toolchain rather than Homebrew or a system package manager to compile dev extensions).
+- The `wasm32-wasip2` target:
+
+```sh
+rustup target add wasm32-wasip2
+```
+
+### 1. Clone the repository
+
+```sh
+git clone -b dev https://github.com/Dreckr/zed-extension-kotlin.git
+cd zed-extension-kotlin
+```
+
+### 2. Build `kotlin-lsp-proxy`
+
+Because the proxy binary is not yet published as an upstream release asset, build it locally to enable `kotlin-lsp-proxy` features (JAR/JDK navigation and decompilation, monorepo subproject discovery, opt-in proxy code actions, and DAP/test debugging):
+
+```sh
+cd proxy
+cargo build --release --locked
+```
+
+This builds `proxy/target/release/kotlin-lsp-proxy` (or `proxy\target\release\kotlin-lsp-proxy.exe` on Windows).
+
+### 3. Load the dev extension in Zed
+
+1. Open the Extensions view in Zed (`zed: extensions`, or `Cmd+Shift+X` / `Ctrl+Shift+X`).
+2. If you already have the marketplace **Kotlin** extension installed, uninstall it first.
+3. Click **Install Dev Extension** and select the cloned `zed-extension-kotlin` directory.
+
+### 4. Configure `settings.json`
+
+Enable `kotlin-lsp` and point `settings.proxy_path` at the locally built proxy binary (leading `~/` is supported on macOS and Linux; use an absolute path on Windows):
+
+```json
+{
+  "languages": {
+    "Kotlin": {
+      "language_servers": ["kotlin-lsp"]
+    }
+  },
+  "lsp": {
+    "kotlin-lsp": {
+      "settings": {
+        "proxy_path": "/path/to/zed-extension-kotlin/proxy/target/release/kotlin-lsp-proxy"
+      }
+    }
+  }
+}
+```
+
+### Updating
+
+After pulling new commits, rebuild `kotlin-lsp-proxy` (`cargo build --release --locked` inside `proxy/`), click **Rebuild** on the Kotlin dev extension in Zed's Extensions view, and restart the language server (`editor: restart language server`).
